@@ -1,4 +1,11 @@
-// Resolve tab row favicons: prefer server/client URL, then host-based icon service.
+// Resolve tab row favicons from the stored URL only.
+//
+// There is deliberately no third-party icon-service fallback: sending every
+// synced hostname to an outside service would leak the user's browsing
+// history to it. A missing/invalid stored favicon renders a local
+// placeholder instead. Stored values are validated (https: or data:image/,
+// length-capped) before use as an <img src>.
+/* global MySyncPolicy */
 (function (globalScope) {
   const PLACEHOLDER =
     'data:image/svg+xml,' +
@@ -6,17 +13,13 @@
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="%23ccc"/></svg>'
     );
 
+  const sanitize =
+    (globalScope.MySyncPolicy && globalScope.MySyncPolicy.sanitizeFaviconUrl) ||
+    (() => '');
+
   function tabFaviconSrc(storedUrl, pageUrl) {
-    const u = (storedUrl || '').trim();
-    if (u) return u;
-    if (!pageUrl) return PLACEHOLDER;
-    try {
-      const hostname = new URL(pageUrl).hostname;
-      if (!hostname) return PLACEHOLDER;
-      return 'https://icons.duckduckgo.com/ip3/' + hostname + '.ico';
-    } catch {
-      return PLACEHOLDER;
-    }
+    void pageUrl; // never derived from the page host; see header comment
+    return sanitize(storedUrl) || PLACEHOLDER;
   }
 
   /**
@@ -25,16 +28,11 @@
    * @param {string} [pageUrl]
    */
   function bindTabFaviconImg(img, storedUrl, pageUrl) {
-    const stored = (storedUrl || '').trim();
     img.referrerPolicy = 'no-referrer';
     img.loading = 'lazy';
-    img.src = tabFaviconSrc(stored, pageUrl);
+    img.src = tabFaviconSrc(storedUrl, pageUrl);
     img.onerror = () => {
       img.onerror = null;
-      if (stored) {
-        img.src = tabFaviconSrc('', pageUrl);
-        return;
-      }
       img.src = PLACEHOLDER;
     };
   }

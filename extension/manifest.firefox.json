@@ -12,13 +12,16 @@
     "history"
   ],
   "host_permissions": [
-    "http://localhost/*",
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": [
     "https://*/*",
     "http://*/*"
   ],
   "background": {
     "scripts": [
       "shared/logger.js",
+      "shared/policy.js",
       "shared/api-client.js",
       "shared/storage.js",
       "src/background/sync-manager.js",

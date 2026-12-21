@@ -1,6 +1,27 @@
 // Storage Manager - Handles extension data persistence
+/* global MySyncPolicy */
 (function (globalScope) {
   const ext = typeof browser !== 'undefined' ? browser : chrome;
+  const policy = globalScope.MySyncPolicy || {};
+  const DEFAULT_SYNC_INTERVAL_MS = policy.DEFAULT_SYNC_INTERVAL_MS || 300000;
+  const normalizeServerUrl =
+    policy.normalizeServerUrl ||
+    ((url) => (typeof url === 'string' ? url.trim().replace(/\/+$/, '') : ''));
+
+  /** Deep copy for JSON-shaped storage values (structuredClone where present). */
+  function cloneValue(value) {
+    if (value === null || typeof value !== 'object') {
+      return value;
+    }
+    if (typeof structuredClone === 'function') {
+      return structuredClone(value);
+    }
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function isPlainObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+  }
 
   class StorageManager {
   constructor() {
@@ -8,16 +29,20 @@
     this.cacheExpiry = 60000; // 1 minute cache
   }
 
-  // Configuration management
-  async getConfig() {
-    return await this.get('config', {
+  configDefaults() {
+    return {
       serverUrl: '',
       deviceToken: '',
+      deviceId: '',
+      /** RFC3339 expiry of deviceToken, when the server reported one. */
+      tokenExpiresAt: '',
+      /** Epoch ms of the last token-refresh attempt (throttle). */
+      lastTokenRefreshAttemptAt: 0,
       deviceName: '',
       email: '',
       syncEnabled: true,
-      syncInterval: 300000, // 5 minutes
-      enableNotifications: true,
+      // One default everywhere; see MySyncPolicy.DEFAULT_SYNC_INTERVAL_MS.
+      syncInterval: DEFAULT_SYNC_INTERVAL_MS,
       enableRealtime: true,
       bookmarkSyncEnabled: true,
       /** bidirectional | upload_only | download_only */
@@ -43,8 +68,18 @@
       /** When true (default), after sync recover gaps using browser history API. */
       historyBackfillEnabled: true,
       /** Whether to sync history (GET /history cache + browser history backfill). */
-      historySyncEnabled: true
-    });
+      historySyncEnabled: true,
+      /** auto | light | dark (options/popup theme). */
+      theme: 'auto'
+    };
+  }
+
+  async getConfig() {
+    const stored = await this.get('config', {});
+    // Merge defaults under the stored value so a config written by an older
+    // version (missing newer keys) still yields a complete config instead of
+    // each caller inventing its own fallback.
+    return { ...this.configDefaults(), ...(isPlainObject(stored) ? stored : {}) };
   }
 
   /**
@@ -52,10 +87,60 @@
    * a single key (e.g. `{ bookmarkConflictAction: 'prompt' }`); with a straight
    * replace those calls silently erased serverUrl, deviceToken and the rest,
    * unpairing the device as a side effect of changing one bookmark setting.
+   *
+   * Pairing guard, enforced here so EVERY settings-save path is covered: a
+   * device token belongs to one (serverUrl, email) account. If either changes
+   * without a fresh token arriving in the same write, the old token/device id
+   * are cleared — otherwise a pairing flow that saves the new server before
+   * authenticating would leave the background syncing the old token (and the
+   * user's tabs) to the new server. A write that carries the old token
+   * unchanged alongside a new server/email (a stale full-config copy) is
+   * treated the same way. Returns the resulting config.
    */
   async setConfig(config) {
+    const updates = isPlainObject(config) ? { ...config } : {};
+    for (const key of Object.keys(updates)) {
+      if (updates[key] === undefined) {
+        delete updates[key];
+      }
+    }
     const current = await this.getConfig();
-    await this.set('config', { ...current, ...config });
+    if (typeof updates.serverUrl === 'string') {
+      updates.serverUrl = normalizeServerUrl(updates.serverUrl);
+    }
+    const serverChanged =
+      typeof updates.serverUrl === 'string' &&
+      normalizeServerUrl(updates.serverUrl) !== normalizeServerUrl(current.serverUrl);
+    const emailChanged =
+      typeof updates.email === 'string' &&
+      updates.email.trim().toLowerCase() !== String(current.email || '').trim().toLowerCase();
+    const freshToken =
+      typeof updates.deviceToken === 'string' &&
+      updates.deviceToken !== '' &&
+      updates.deviceToken !== current.deviceToken;
+    let pairingCleared = false;
+    if ((serverChanged || emailChanged) && current.deviceToken && !freshToken) {
+      updates.deviceToken = '';
+      updates.deviceId = '';
+      updates.tokenExpiresAt = '';
+      pairingCleared = true;
+    }
+    if (updates.deviceToken === '') {
+      if (updates.deviceId === undefined) updates.deviceId = '';
+      if (updates.tokenExpiresAt === undefined) updates.tokenExpiresAt = '';
+      pairingCleared = pairingCleared || !!current.deviceToken;
+    }
+    if (freshToken && updates.tokenExpiresAt === undefined) {
+      // A new token's expiry is unknown until recorded/decoded; never keep
+      // the previous token's expiry attached to it.
+      updates.tokenExpiresAt = '';
+    }
+    const next = { ...current, ...updates };
+    await this.set('config', next);
+    if (pairingCleared) {
+      await this.setDeviceInfo({ id: null, registeredAt: null });
+    }
+    return next;
   }
 
   // Tab data management
@@ -304,28 +389,58 @@
     });
   }
 
-  // Cache management
+  // Cache management. Values are copied in and out: handing callers the
+  // cached object itself meant a caller mutating a returned array/object
+  // (pushing a queued event, editing a config) silently mutated the cache
+  // for every later reader in this context.
   getCached(key) {
     const cached = this.cache.get(key);
     if (cached && Date.now() - cached.timestamp < this.cacheExpiry) {
-      return cached.value;
+      return cloneValue(cached.value);
     }
     return null;
   }
 
   setCached(key, value) {
     this.cache.set(key, {
-      value,
+      value: cloneValue(value),
       timestamp: Date.now()
     });
   }
 
+  /**
+   * Keys written from more than one context (background/popup/options) or
+   * whose staleness could resurrect cleared state. A per-context 60s cache
+   * for these would let one context overwrite another's newer value (e.g.
+   * options saving a stale config over a just-rotated token), so they are
+   * always read from storage.
+   */
+  isNoCacheKey(key) {
+    const noCache = new Set([
+      'config',
+      'syncState',
+      'deviceInfo',
+      'queuedEvents',
+      'tabSnapshot',
+      'tabCache',
+      'remoteTabs',
+      'remoteTabsUpdated',
+      'bookmarkIdMaps',
+      'bookmarkSyncState',
+      'bookmarkTrash',
+      'historyEventsCache',
+      'cachedQuotaResponse',
+      'cachedDevicesList',
+      'serverEpoch',
+      'lastExtensionActivityAt',
+      'browserHistoryImported'
+    ]);
+    return noCache.has(key) || String(key).startsWith('browserHistoryImported:');
+  }
+
   // Low-level storage operations
   async get(key, defaultValue = null) {
-    // syncState is written from the popup (health probe) and read in the service
-    // worker (GET_SYNC_STATUS). Per-context in-memory cache would stay stale for
-    // up to cacheExpiry; never cache this key.
-    const noCache = key === 'syncState';
+    const noCache = this.isNoCacheKey(key);
     if (!noCache) {
       const cached = this.getCached(key);
       if (cached !== null) {
@@ -335,24 +450,24 @@
 
     try {
       const result = await ext.storage.local.get(key);
-      const value = result[key] !== undefined ? result[key] : defaultValue;
+      const value = result[key] !== undefined ? result[key] : cloneValue(defaultValue);
 
       if (!noCache) {
         this.setCached(key, value);
       }
 
-      return value;
+      return cloneValue(value);
     } catch (error) {
       logger.error(`Failed to get storage key ${key}:`, error);
-      return defaultValue;
+      return cloneValue(defaultValue);
     }
   }
 
   async set(key, value) {
     try {
-      await ext.storage.local.set({ [key]: value });
+      await ext.storage.local.set({ [key]: cloneValue(value) });
 
-      if (key === 'syncState') {
+      if (this.isNoCacheKey(key)) {
         this.cache.delete(key);
       } else {
         this.setCached(key, value);
@@ -399,35 +514,323 @@
     return null;
   }
 
-  async exportData() {
-    try {
-      const allData = await ext.storage.local.get();
-      return {
-        version: '1.0',
-        timestamp: Date.now(),
-        data: allData
-      };
-    } catch (error) {
-      logger.error('Failed to export data:', error);
-      throw error;
-    }
+  /** Storage key recording that browser history was imported for an account. */
+  browserHistoryImportedKey(config) {
+    const server = normalizeServerUrl(config && config.serverUrl);
+    const email = String((config && config.email) || '').trim().toLowerCase();
+    return `browserHistoryImported:${server}|${email}`;
   }
 
-  async importData(exportData) {
-    try {
-      if (!exportData.data || !exportData.version) {
-        throw new Error('Invalid export data format');
-      }
+  async isBrowserHistoryImported(config) {
+    const perAccount = await this.get(this.browserHistoryImportedKey(config), false);
+    if (perAccount) {
+      return true;
+    }
+    // Legacy single flag from before per-account keys: it meant "imported for
+    // whatever account was paired then". Honour it for the current account
+    // (and record it per-account) instead of re-importing everything once.
+    const legacy = await this.get('browserHistoryImported', false);
+    if (legacy) {
+      await this.set(this.browserHistoryImportedKey(config), true);
+      await this.remove('browserHistoryImported');
+      return true;
+    }
+    return false;
+  }
 
-      // Clear existing data
-      await this.clear();
-      
-      // Import new data
-      await ext.storage.local.set(exportData.data);
-      
+  async markBrowserHistoryImported(config) {
+    await this.set(this.browserHistoryImportedKey(config), true);
+    await this.remove('browserHistoryImported');
+  }
+
+  /**
+   * THE full reset of server-derived state, shared by purge, revoke and
+   * disconnect so the three can never drift apart. Clears everything that
+   * was learned from (or queued for) a server account: queued events,
+   * bookmark dirty flag/version/id maps/merge base/trash, tab cache and
+   * snapshot, remote tabs, history caches, quota/device caches, sync state,
+   * server epoch and the history-import markers. It never touches the
+   * user's actual browser bookmarks or history.
+   *
+   * Options:
+   * - clearPairing: also drop deviceToken/deviceId/expiry and device info
+   *   (revoke/disconnect). Settings (server, email, preferences) are kept.
+   * - bookmarkBaseline 'empty-server' (purge): the server tree was just
+   *   deleted while this device stays paired, so record a synced-empty
+   *   baseline — otherwise the next sync would re-upload the whole local
+   *   tree and resurrect what was purged. A later user edit marks dirty
+   *   and resumes normal sync. Default 'never-synced' (revoke/disconnect):
+   *   the next pairing uploads afresh.
+   * - historyImport 'mark-current' (purge): keep the current account marked
+   *   as imported so the one-time browser-history import does not resurrect
+   *   purged history on the next start. Default clears every marker.
+   */
+  async resetDerivedState(options = {}) {
+    const clearPairing = options.clearPairing === true;
+    const config = await this.getConfig();
+    const now = Date.now();
+
+    if (clearPairing) {
+      // Clear credentials first: tab-event/sync guards read config on every
+      // event, so nothing new gets recorded while the rest is cleared.
+      await this.set('config', {
+        ...config,
+        deviceToken: '',
+        deviceId: '',
+        tokenExpiresAt: '',
+        lastTokenRefreshAttemptAt: 0
+      });
+      this.cache.delete('config');
+      await this.setDeviceInfo({ id: null, name: '', registeredAt: null });
+    }
+
+    const removeKeys = [
+      'tabSnapshot',
+      'tabCache',
+      'queuedEvents',
+      'remoteTabs',
+      'remoteTabsUpdated',
+      'bookmarkIdMaps',
+      'bookmarkTrash',
+      'historyEventsCache',
+      'cachedQuotaResponse',
+      'cachedDevicesList',
+      'serverEpoch',
+      'bookmarkLocalWinsMigrationNotice',
+      'diagnosticsSnapshot',
+      'errorLog'
+    ];
+    // History-import markers are per-account keys; sweep them all, then
+    // re-mark the current account when the caller asked to keep it imported.
+    try {
+      const all = await ext.storage.local.get();
+      for (const key of Object.keys(all || {})) {
+        if (key === 'browserHistoryImported' ||
+            key.startsWith('browserHistoryImported:')) {
+          removeKeys.push(key);
+        }
+      }
+    } catch (e) {
+      removeKeys.push('browserHistoryImported');
+    }
+    await ext.storage.local.remove([...new Set(removeKeys)]);
+    for (const key of removeKeys) {
+      this.cache.delete(key);
+    }
+
+    await this.set('bookmarkSyncState', {
+      lastServerVersion: 0,
+      localDirty: false,
+      lastSyncedAt: options.bookmarkBaseline === 'empty-server' ? now : null,
+      lastError: null,
+      lastServerNodes: options.bookmarkBaseline === 'empty-server' ? [] : null,
+      pendingConflict: null
+    });
+    await this.set('syncState', {
+      lastSyncTime: null,
+      lastSyncResult: null,
+      syncEnabled: config.syncEnabled !== false,
+      lastServerVersion: 0,
+      serverReachable: null,
+      lastHeartbeatAt: null,
+      lastServerError: options.lastServerError || null,
+      rateLimitedUntil: 0
+    });
+    // Backfill watermark: without this, the offline-gap backfill would
+    // re-upload browser history from before the reset.
+    await this.set('lastExtensionActivityAt', now);
+
+    if (options.historyImport === 'mark-current') {
+      await this.markBrowserHistoryImported(config);
+    }
+
+    this.cache.clear();
+  }
+
+  /**
+   * Export extension data. The device token is a live credential for the
+   * account, so it is excluded unless the caller explicitly opts in.
+   */
+  async exportData(options = {}) {
+    const includeToken = options.includeToken === true;
+    const allData = cloneValue(await ext.storage.local.get());
+    delete allData.__mysyncImportTemp;
+    if (!includeToken && isPlainObject(allData.config)) {
+      delete allData.config.deviceToken;
+      delete allData.config.tokenExpiresAt;
+      delete allData.config.lastTokenRefreshAttemptAt;
+    }
+    return {
+      version: '1.0',
+      timestamp: Date.now(),
+      includesDeviceToken: includeToken,
+      data: allData
+    };
+  }
+
+  /**
+   * Validate an export payload's schema: known keys only, with the right
+   * types. Returns a sanitized deep copy, or throws with the reason. Import
+   * replaces all extension storage, so nothing unvalidated may reach it.
+   */
+  validateImportData(exportData) {
+    if (!isPlainObject(exportData)) {
+      throw new Error('Backup is not a JSON object');
+    }
+    if (exportData.version !== '1.0') {
+      throw new Error(`Unsupported backup version: ${String(exportData.version)}`);
+    }
+    if (!isPlainObject(exportData.data)) {
+      throw new Error('Backup has no data object');
+    }
+    const data = exportData.data;
+    const objectKeys = new Set([
+      'config', 'deviceInfo', 'preferences', 'syncState', 'stats',
+      'tabCache', 'bookmarkIdMaps', 'bookmarkSyncState',
+      'historyEventsCache', 'cachedQuotaResponse', 'cachedDevicesList',
+      'diagnosticsSnapshot'
+    ]);
+    const arrayKeys = new Set([
+      'tabSnapshot', 'queuedEvents', 'remoteTabs', 'errorLog', 'bookmarkTrash'
+    ]);
+    const numberKeys = new Set([
+      'remoteTabsUpdated', 'lastExtensionActivityAt'
+    ]);
+    const stringKeys = new Set(['serverEpoch', 'dataVersion', 'optionsOpenTab']);
+    const booleanKeys = new Set([
+      'browserHistoryImported', 'bookmarkConflictMergeMigration',
+      'bookmarkLocalWinsMigrationNotice'
+    ]);
+    const clean = {};
+    for (const [key, value] of Object.entries(data)) {
+      if (key.startsWith('browserHistoryImported:')) {
+        if (typeof value !== 'boolean') {
+          throw new Error(`Backup key ${key} must be a boolean`);
+        }
+        clean[key] = value;
+      } else if (objectKeys.has(key)) {
+        if (!isPlainObject(value)) {
+          throw new Error(`Backup key ${key} must be an object`);
+        }
+        clean[key] = cloneValue(value);
+      } else if (arrayKeys.has(key)) {
+        if (!Array.isArray(value)) {
+          throw new Error(`Backup key ${key} must be an array`);
+        }
+        clean[key] = cloneValue(value);
+      } else if (numberKeys.has(key)) {
+        if (typeof value !== 'number' || !Number.isFinite(value)) {
+          throw new Error(`Backup key ${key} must be a number`);
+        }
+        clean[key] = value;
+      } else if (stringKeys.has(key)) {
+        if (typeof value !== 'string') {
+          throw new Error(`Backup key ${key} must be a string`);
+        }
+        clean[key] = value;
+      } else if (booleanKeys.has(key)) {
+        if (typeof value !== 'boolean') {
+          throw new Error(`Backup key ${key} must be a boolean`);
+        }
+        clean[key] = value;
+      } else {
+        throw new Error(`Backup contains unknown key: ${key}`);
+      }
+    }
+    if (clean.config !== undefined) {
+      clean.config = this.validateImportConfig(clean.config);
+    }
+    return clean;
+  }
+
+  validateImportConfig(config) {
+    const stringFields = new Set([
+      'serverUrl', 'deviceToken', 'deviceId', 'tokenExpiresAt',
+      'deviceName', 'email', 'theme'
+    ]);
+    const booleanFields = new Set([
+      'syncEnabled', 'enableRealtime', 'bookmarkSyncEnabled',
+      'bookmarkLocalWinsAcknowledged', 'historyBackfillEnabled',
+      'historySyncEnabled', 'enableNotifications'
+    ]);
+    const numberFields = new Set(['syncInterval', 'lastTokenRefreshAttemptAt']);
+    const enumFields = {
+      bookmarkSyncDirection: ['bidirectional', 'upload_only', 'download_only'],
+      bookmarkConflictAction: ['auto_merge', 'use_server', 'use_local', 'prompt', 'auto_prefer'],
+      bookmarkAutoResolution: ['server_wins', 'local_wins'],
+      bookmarkDeletePolicy: ['match_server', 'keep_local']
+    };
+    const clean = {};
+    for (const [key, value] of Object.entries(config)) {
+      if (stringFields.has(key)) {
+        if (typeof value !== 'string') {
+          throw new Error(`Backup config.${key} must be a string`);
+        }
+        clean[key] = key === 'serverUrl' ? normalizeServerUrl(value) : value;
+      } else if (booleanFields.has(key)) {
+        if (typeof value !== 'boolean') {
+          throw new Error(`Backup config.${key} must be a boolean`);
+        }
+        clean[key] = value;
+      } else if (numberFields.has(key)) {
+        if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+          throw new Error(`Backup config.${key} must be a non-negative number`);
+        }
+        clean[key] = value;
+      } else if (enumFields[key]) {
+        if (!enumFields[key].includes(value)) {
+          throw new Error(`Backup config.${key} has an unknown value`);
+        }
+        clean[key] = value;
+      } else {
+        throw new Error(`Backup config contains unknown key: ${key}`);
+      }
+    }
+    if (clean.serverUrl &&
+        !/^https?:\/\/[^/\s]+/i.test(clean.serverUrl)) {
+      throw new Error('Backup config.serverUrl is not an http(s) URL');
+    }
+    return clean;
+  }
+
+  /**
+   * Import a validated backup: write it to a temp key and read it back
+   * first, then swap it in. Any failure restores the previous contents, so
+   * a bad backup cannot leave the extension half-wiped.
+   */
+  async importData(exportData) {
+    const clean = this.validateImportData(exportData);
+    const backup = await ext.storage.local.get();
+    delete backup.__mysyncImportTemp;
+    try {
+      await ext.storage.local.set({ __mysyncImportTemp: clean });
+      const staged = await ext.storage.local.get('__mysyncImportTemp');
+      if (JSON.stringify(staged.__mysyncImportTemp) !== JSON.stringify(clean)) {
+        throw new Error('Staged backup did not read back intact');
+      }
+      const existingKeys = Object.keys(backup).filter((k) => !(k in clean));
+      if (existingKeys.length > 0) {
+        await ext.storage.local.remove(existingKeys);
+      }
+      await ext.storage.local.set(clean);
+      await ext.storage.local.remove('__mysyncImportTemp');
+      this.cache.clear();
       logger.log('Data imported successfully');
+      return clean;
     } catch (error) {
-      logger.error('Failed to import data:', error);
+      logger.error('Import failed; restoring previous data:', error);
+      try {
+        const current = await ext.storage.local.get();
+        const extraKeys = Object.keys(current).filter((k) => !(k in backup));
+        if (extraKeys.length > 0) {
+          await ext.storage.local.remove(extraKeys);
+        }
+        await ext.storage.local.set(backup);
+        await ext.storage.local.remove('__mysyncImportTemp');
+      } catch (restoreError) {
+        logger.error('Import rollback also failed:', restoreError);
+      }
+      this.cache.clear();
       throw error;
     }
   }

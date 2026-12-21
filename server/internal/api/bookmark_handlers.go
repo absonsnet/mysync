@@ -50,6 +50,18 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 		writeError(w, "Invalid JSON payload", http.StatusBadRequest)
 		return
 	}
+	if len(body.Nodes) > maxBookmarkNodes {
+		writeTooLarge(w, "Too many bookmark nodes")
+		return
+	}
+	// Destructive-write floor: an empty tree needs explicit confirmation.
+	// v1.2.0 always sends at least the root folders, even with no
+	// bookmarks, so rejecting a bare empty list cannot break it — it only
+	// stops a glitched read from wiping the synced tree.
+	if len(body.Nodes) == 0 && !body.AllowEmpty {
+		writeError(w, "Empty bookmark tree rejected; send allow_empty:true to clear bookmarks", http.StatusBadRequest)
+		return
+	}
 
 	tx, err := r.db.Begin()
 	if err != nil {
@@ -67,6 +79,28 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// Optimistic locking is mandatory once the server holds a tree: every
+	// v1.2.0 bookmark PUT sends base_version (including 0 on first push),
+	// so an omitted field against a non-empty server is a client that has
+	// not seen the current tree and must not silently overwrite it. Answer
+	// 409 with the server tree — the shape v1.2.0 already merges from —
+	// rather than 400. Omission is only accepted at server version 0
+	// (nothing to clobber).
+	if serverVer > 0 && (body.BaseVersion == nil || *body.BaseVersion != serverVer) {
+		base := int64(0)
+		if body.BaseVersion != nil {
+			base = *body.BaseVersion
+		}
+		nodes, _ := r.loadBookmarkNodes(tx, userID)
+		writeJSONStatus(w, http.StatusConflict, models.BookmarksConflictResponse{
+			Error:         "version_conflict",
+			ServerVersion: serverVer,
+			BaseVersion:   base,
+			Nodes:         nodes,
+			Hint:          "GET /bookmarks then merge and retry with base_version = server version",
+		})
+		return
+	}
 	if body.BaseVersion != nil && *body.BaseVersion != serverVer {
 		nodes, _ := r.loadBookmarkNodes(tx, userID)
 		writeJSONStatus(w, http.StatusConflict, models.BookmarksConflictResponse{
@@ -79,9 +113,15 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	clean, verr := validateBookmarkNodes(body.Nodes)
+	clean, skippedNodes, verr := validateBookmarkNodes(body.Nodes)
 	if verr != "" {
 		writeError(w, verr, http.StatusBadRequest)
+		return
+	}
+	// A payload whose every node was skipped (e.g. only bookmarklets) is
+	// an empty tree in effect and needs the same allow_empty confirmation.
+	if len(clean) == 0 && !body.AllowEmpty {
+		writeError(w, "Empty bookmark tree rejected; send allow_empty:true to clear bookmarks", http.StatusBadRequest)
 		return
 	}
 
@@ -115,7 +155,14 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 		r.notifyUser(userID, fmt.Sprintf(
 			`{"type":"bookmark_change","device_id":%q,"version":%d}`, deviceID, newVer))
 	}
-	writeJSON(w, map[string]int64{"version": newVer, "changed": boolToInt(changed)})
+	// skipped_nodes is additive: nodes dropped for non-http(s) URLs
+	// (bookmarklets, place: queries) so the client can surface the count
+	// instead of the nodes silently vanishing from the synced tree.
+	writeJSON(w, map[string]int64{
+		"version":       newVer,
+		"changed":       boolToInt(changed),
+		"skipped_nodes": int64(skippedNodes),
+	})
 }
 
 func (r *Router) loadBookmarkVersion(tx *sql.Tx, userID string) (int64, error) {
@@ -167,64 +214,122 @@ type normalizedNode struct {
 	Position int
 }
 
-// validateBookmarkNodes rejects payloads that would corrupt the tree: blank or
-// duplicate ids, parents that aren't in the same payload, and parent cycles.
-// Without this the server happily stores orphans and loops, which clients then
-// have to defend against while walking the tree.
-func validateBookmarkNodes(nodes []models.BookmarkNode) ([]normalizedNode, string) {
-	out := make([]normalizedNode, 0, len(nodes))
-	byID := make(map[string]string, len(nodes)) // id -> parent id ("" = root)
+// validateBookmarkNodes rejects payloads that would corrupt the tree: blank
+// or duplicate ids, parents that aren't in the same payload, and parent
+// cycles. Without this the server happily stores orphans and loops, which
+// clients then have to defend against while walking the tree.
+//
+// Nodes whose URL is not http(s) — javascript: bookmarklets, Firefox
+// place: queries, about:/data: pages — are skipped and counted, not stored
+// and not a whole-PUT failure: one bookmarklet must not break bookmark sync
+// for the whole tree. Children of a skipped node are reparented to its
+// nearest kept ancestor so skipping cannot orphan them. Titles are
+// truncated to the field cap rather than rejecting the tree.
+func validateBookmarkNodes(nodes []models.BookmarkNode) (clean []normalizedNode, skipped int, errMsg string) {
+	type rawNode struct {
+		id, parent, title string
+		url               sql.NullString
+		position          int
+		skip              bool
+	}
+	byID := make(map[string]*rawNode, len(nodes))
+	order := make([]*rawNode, 0, len(nodes))
 
 	for _, n := range nodes {
 		id := strings.TrimSpace(n.ID)
 		if id == "" {
-			return nil, "Bookmark node is missing an id"
+			return nil, 0, "Bookmark node is missing an id"
+		}
+		if len(id) > maxBookmarkIDLength {
+			return nil, 0, "Bookmark node id too long"
 		}
 		if _, dup := byID[id]; dup {
-			return nil, "Duplicate bookmark node id: " + id
+			return nil, 0, "Duplicate bookmark node id: " + id
 		}
-
-		var p sql.NullString
 		parent := ""
 		if n.ParentID != nil {
 			parent = strings.TrimSpace(*n.ParentID)
 		}
-		if parent != "" {
-			if parent == id {
-				return nil, "Bookmark node is its own parent: " + id
-			}
-			p = sql.NullString{String: parent, Valid: true}
+		if len(parent) > maxBookmarkIDLength {
+			return nil, 0, "Bookmark node parent id too long"
 		}
-
-		var u sql.NullString
+		if parent == id {
+			return nil, 0, "Bookmark node is its own parent: " + id
+		}
+		rn := &rawNode{
+			id:       id,
+			parent:   parent,
+			title:    truncateRunes(n.Title, maxTitleRunes),
+			position: n.Position,
+		}
 		if n.URL != nil {
 			if trim := strings.TrimSpace(*n.URL); trim != "" {
-				u = sql.NullString{String: trim, Valid: true}
+				if isSyncableURL(trim) {
+					rn.url = sql.NullString{String: trim, Valid: true}
+				} else {
+					rn.skip = true
+					skipped++
+				}
 			}
 		}
-
-		byID[id] = parent
-		out = append(out, normalizedNode{ID: id, ParentID: p, Title: n.Title, URL: u, Position: n.Position})
+		byID[id] = rn
+		order = append(order, rn)
 	}
 
-	// Every non-root parent must be present, and walking upward must terminate.
-	for id := range byID {
-		seen := map[string]bool{id: true}
-		cur := byID[id]
+	// resolveParent walks up through skipped ancestors to the nearest kept
+	// ancestor ("" = root), reporting missing parents and cycles.
+	resolveParent := func(rn *rawNode) (string, string) {
+		seen := map[string]bool{rn.id: true}
+		cur := rn.parent
 		for cur != "" {
-			parent, ok := byID[cur]
+			parentNode, ok := byID[cur]
 			if !ok {
-				return nil, "Bookmark node references a missing parent: " + cur
+				return "", "Bookmark node references a missing parent: " + cur
 			}
 			if seen[cur] {
-				return nil, "Bookmark tree contains a parent cycle at: " + cur
+				return "", "Bookmark tree contains a parent cycle at: " + cur
 			}
 			seen[cur] = true
-			cur = parent
+			if !parentNode.skip {
+				return cur, ""
+			}
+			cur = parentNode.parent
+		}
+		return "", ""
+	}
+
+	out := make([]normalizedNode, 0, len(order))
+	resolvedParent := make(map[string]string, len(order))
+	for _, rn := range order {
+		if rn.skip {
+			continue
+		}
+		parent, verr := resolveParent(rn)
+		if verr != "" {
+			return nil, 0, verr
+		}
+		resolvedParent[rn.id] = parent
+		var p sql.NullString
+		if parent != "" {
+			p = sql.NullString{String: parent, Valid: true}
+		}
+		out = append(out, normalizedNode{ID: rn.id, ParentID: p, Title: rn.title, URL: rn.url, Position: rn.position})
+	}
+
+	// Walking upward from every kept node must terminate (kept-node cycle).
+	for id := range resolvedParent {
+		seen := map[string]bool{id: true}
+		cur := resolvedParent[id]
+		for cur != "" {
+			if seen[cur] {
+				return nil, 0, "Bookmark tree contains a parent cycle at: " + cur
+			}
+			seen[cur] = true
+			cur = resolvedParent[cur]
 		}
 	}
 
-	return out, ""
+	return out, skipped, ""
 }
 
 // applyBookmarkNodes reconciles the stored tree with the submitted one. The

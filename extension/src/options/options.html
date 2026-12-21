@@ -238,26 +238,19 @@
           <div class="form-group">
             <label for="syncInterval">Background sync interval</label>
             <select id="syncInterval">
-              <option value="5000" selected>Every 5 seconds</option>
+              <option value="5000">Every 5 seconds</option>
               <option value="60000">Every minute</option>
-              <option value="300000">Every 5 minutes</option>
+              <option value="300000" selected>Every 5 minutes</option>
               <option value="600000">Every 10 minutes</option>
               <option value="1800000">Every 30 minutes</option>
             </select>
-            <small class="help-text">The extension runs a timer at this interval while the background service worker is awake (e.g. every 5s if selected). Browsers can suspend that worker; a separate backup alarm (at least 1 minute) is also scheduled. Real-time mode still pushes on tab changes when enabled.</small>
+            <small class="help-text">Periodic catch-up interval (default 5 minutes). Tab changes already sync promptly via real-time mode and the tab-event queue, so this timer is only a backup. Browsers can suspend the background worker; a separate backup alarm (at least 1 minute) is also scheduled.</small>
           </div>
 
           <div class="form-group">
             <div class="checkbox-group">
               <input type="checkbox" id="enableRealtime" checked>
               <label for="enableRealtime">Use real-time sync (WebSocket / SSE)</label>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <div class="checkbox-group">
-              <input type="checkbox" id="enableNotifications" checked>
-              <label for="enableNotifications">Show sync notifications</label>
             </div>
           </div>
 
@@ -304,7 +297,8 @@
 
           <div class="form-actions">
             <button id="refreshQuotaBtn" class="secondary-btn">Refresh quota</button>
-            <button id="clearHistoryBtn" class="danger-btn">Clear local history</button>
+            <button id="clearHistoryCacheBtn" class="secondary-btn">Clear local history cache</button>
+            <button id="clearHistoryBtn" class="danger-btn">Delete synced history on server…</button>
           </div>
         </div>
       </div>
@@ -792,6 +786,7 @@
   </dialog>
 
   <script src="../../shared/logger.js"></script>
+  <script src="../../shared/policy.js"></script>
   <script src="../../shared/api-client.js"></script>
   <script src="../../shared/storage.js"></script>
   <script src="../../shared/quota-ui.js"></script>

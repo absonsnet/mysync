@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -104,21 +103,47 @@ func (r *Router) getHistorySessions(w http.ResponseWriter, req *http.Request) {
 	closedTo := strings.TrimSpace(q.Get("closed_to"))
 	sort := strings.TrimSpace(q.Get("sort"))
 
-	limit := 100
-	if v := q.Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 500 {
-			limit = n
-		}
+	// Strict parameters: invalid limit/offset/status/sort/time is a 400,
+	// not a silently-defaulted query. v1.2.0 sends limit=100, offset>=0,
+	// status open/closed or omitted, and a sort from the fixed list below
+	// (its opened/closed filter inputs are free text, so a typo there now
+	// surfaces as an error instead of an empty table).
+	limit, ok := parseLimitParam(q, "limit", 100, 1, 500)
+	if !ok {
+		writeError(w, "Invalid limit parameter", http.StatusBadRequest)
+		return
 	}
-	offset := 0
-	if v := q.Get("offset"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 100000 {
-			offset = n
+	offset, ok := parseLimitParam(q, "offset", 0, 0, 100000)
+	if !ok {
+		writeError(w, "Invalid offset parameter", http.StatusBadRequest)
+		return
+	}
+	switch status {
+	case "", "all", "open", "closed":
+	default:
+		writeError(w, "Invalid status parameter", http.StatusBadRequest)
+		return
+	}
+	timeParams := map[string]*time.Time{}
+	for name, raw := range map[string]string{
+		"opened_from": openedFrom, "opened_to": openedTo,
+		"closed_from": closedFrom, "closed_to": closedTo,
+	} {
+		if raw == "" {
+			continue
 		}
+		t, ok := parseFilterTimeStrict(raw)
+		if !ok {
+			writeError(w, "Invalid "+name+" parameter", http.StatusBadRequest)
+			return
+		}
+		tt := t
+		timeParams[name] = &tt
 	}
 
 	order := "z.opened_at DESC"
 	switch sort {
+	case "", "opened_desc":
 	case "opened_asc":
 		order = "z.opened_at ASC"
 	case "last_active_desc":
@@ -129,6 +154,9 @@ func (r *Router) getHistorySessions(w http.ResponseWriter, req *http.Request) {
 		order = "z.closed_at DESC"
 	case "closed_asc":
 		order = "z.closed_at ASC"
+	default:
+		writeError(w, "Invalid sort parameter", http.StatusBadRequest)
+		return
 	}
 
 	innerWhere := "WHERE t.user_id = ?"
@@ -163,29 +191,31 @@ GROUP BY t.user_id, t.device_id, t.tab_correlation_id`
 	queryArgs := []interface{}{userID}
 	queryArgs = append(queryArgs, args...)
 
+	// LIKE wildcards in the search text are escaped so % and _ match
+	// literally (a title search for "100%" must not match everything).
 	if titleQ != "" {
-		outer += " AND z.title LIKE ?"
-		queryArgs = append(queryArgs, "%"+titleQ+"%")
+		outer += ` AND z.title LIKE ? ESCAPE '\'`
+		queryArgs = append(queryArgs, "%"+escapeLike(titleQ)+"%")
 	}
 	if urlQ != "" {
-		outer += " AND z.url LIKE ?"
-		queryArgs = append(queryArgs, "%"+urlQ+"%")
+		outer += ` AND z.url LIKE ? ESCAPE '\'`
+		queryArgs = append(queryArgs, "%"+escapeLike(urlQ)+"%")
 	}
-	if openedFrom != "" {
+	if t := timeParams["opened_from"]; t != nil {
 		outer += " AND z.opened_at >= ?"
-		queryArgs = append(queryArgs, parseFilterTime(openedFrom))
+		queryArgs = append(queryArgs, *t)
 	}
-	if openedTo != "" {
+	if t := timeParams["opened_to"]; t != nil {
 		outer += " AND z.opened_at <= ?"
-		queryArgs = append(queryArgs, parseFilterTime(openedTo))
+		queryArgs = append(queryArgs, *t)
 	}
-	if closedFrom != "" {
+	if t := timeParams["closed_from"]; t != nil {
 		outer += " AND z.closed_at IS NOT NULL AND z.closed_at >= ?"
-		queryArgs = append(queryArgs, parseFilterTime(closedFrom))
+		queryArgs = append(queryArgs, *t)
 	}
-	if closedTo != "" {
+	if t := timeParams["closed_to"]; t != nil {
 		outer += " AND z.closed_at IS NOT NULL AND z.closed_at <= ?"
-		queryArgs = append(queryArgs, parseFilterTime(closedTo))
+		queryArgs = append(queryArgs, *t)
 	}
 	switch status {
 	case "open":

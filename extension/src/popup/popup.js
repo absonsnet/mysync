@@ -1,5 +1,5 @@
 // Popup JavaScript - Main UI controller
-/* global APIClient, StorageManager, formatQuotaSizeLabel, quotaBarPercent, bindTabFaviconImg */
+/* global APIClient, StorageManager, formatQuotaSizeLabel, quotaBarPercent, bindTabFaviconImg, MySyncPolicy */
 
 const ext = typeof browser !== 'undefined' ? browser : chrome;
 
@@ -168,12 +168,9 @@ class PopupController {
 
   async loadConfiguration() {
     const config = await this.storage.getConfig();
-    if (config.serverUrl) {
-      this.apiClient.setServerUrl(config.serverUrl);
-    }
-    if (config.deviceToken) {
-      this.apiClient.setDeviceToken(config.deviceToken);
-    }
+    // Both halves together, clearing any stale token: never pair a token
+    // with a different server's URL.
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
   }
 
   /**
@@ -185,7 +182,7 @@ class PopupController {
     if (!config?.serverUrl) {
       return;
     }
-    this.apiClient.setServerUrl(config.serverUrl);
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
     const now = new Date().toISOString();
     try {
       await this.apiClient.healthCheck();
@@ -611,7 +608,7 @@ class PopupController {
       if (typeof bindTabFaviconImg === 'function') {
         bindTabFaviconImg(favicon, normalized.faviconUrl, normalized.url);
       } else {
-        favicon.src = normalized.faviconUrl || '';
+        favicon.src = MySyncPolicy.sanitizeFaviconUrl(normalized.faviconUrl || '');
       }
       tabDiv.appendChild(favicon);
     } else {
@@ -668,8 +665,12 @@ class PopupController {
   }
 
   async openWindowTabs(urls) {
-    const clean = (urls || []).filter(Boolean);
-    if (clean.length === 0) return;
+    // Synced URLs are untrusted: only http/https (and about:blank) may open.
+    const clean = (urls || []).filter((u) => MySyncPolicy.isOpenableUrl(u));
+    if (clean.length === 0) {
+      this.showError('No openable (http/https) tabs in this window.');
+      return;
+    }
     if (clean.length === 1) {
       await this.openTab(clean[0]);
       return;
@@ -793,8 +794,8 @@ class PopupController {
 
   async performManualSync() {
     const config = await this.storage.getConfig();
-    const parts = [];
-    if (config.syncEnabled !== false) parts.push('tabs');
+    // Manual sync runs even when automatic sync is disabled.
+    const parts = ['tabs'];
     if (config.bookmarkSyncEnabled !== false) parts.push('bookmarks');
     if (config.historySyncEnabled !== false) parts.push('history');
     const label = parts.length > 0 ? `Syncing ${parts.join(', ')}...` : 'Syncing...';
@@ -808,6 +809,20 @@ class PopupController {
         if (r.rateLimited) {
           const secs = Math.ceil((r.retryAfterMs || 0) / 1000);
           this.showError(`Server is rate limiting this device. Sync resumes automatically in ${secs}s.`);
+          return;
+        }
+        if (r.error) {
+          this.showError('Sync failed: ' + r.error);
+          return;
+        }
+        if (r.skipped) {
+          this.showError(r.disabled
+            ? 'Sync is disabled in Settings.'
+            : 'Sync already in progress; try again in a moment.');
+          return;
+        }
+        if (r.bookmarksSynced === false) {
+          this.showError('Tabs synced, but bookmark sync failed. See Settings for details.');
           return;
         }
         this.showSuccessToast('Sync complete');
@@ -837,19 +852,26 @@ class PopupController {
     if (!config.serverUrl || !config.deviceToken) {
       throw new Error('Not configured');
     }
-    this.apiClient.setServerUrl(config.serverUrl);
-    this.apiClient.setDeviceToken(config.deviceToken);
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
+    try {
+      await MySyncPolicy.refreshTokenIfNeeded(this.storage, this.apiClient);
+    } catch (e) {
+      logger.warn('Device token refresh failed; continuing with current token:', e);
+    }
     const syncState = await this.storage.getSyncState();
     let lastServerVersion = syncState?.lastServerVersion || 0;
     const tabs = await this.captureLocalSnapshot();
     await this.storage.setTabSnapshot(tabs);
-    let snapshotResponse = null;
-    if (tabs.length > 0) {
-      snapshotResponse = await this.apiClient.uploadSnapshot({ version: Date.now(), tabs });
-      const snapshotVersion = snapshotResponse?.server_version || snapshotResponse?.serverVersion;
-      if (typeof snapshotVersion === 'number' && snapshotVersion > lastServerVersion) {
-        lastServerVersion = snapshotVersion;
-      }
+    // Upload even when empty (explicit allow_empty): closing every syncable
+    // tab must clear this device's live tabs on the server.
+    const snapshotResponse = await this.apiClient.uploadSnapshot({
+      version: Date.now(),
+      tabs,
+      allowEmpty: tabs.length === 0
+    });
+    const snapshotVersion = snapshotResponse?.server_version || snapshotResponse?.serverVersion;
+    if (typeof snapshotVersion === 'number' && snapshotVersion > lastServerVersion) {
+      lastServerVersion = snapshotVersion;
     }
     const existingRemote = (await this.storage.getRemoteTabs()) || [];
     const hasRemoteCache =
@@ -883,13 +905,14 @@ class PopupController {
     const windows = await ext.windows.getAll({ populate: true });
     const tabs = [];
     for (const window of windows) {
+      if (window.incognito) continue;
       for (const tab of window.tabs) {
-        if (!this.isRestrictedUrl(tab.url)) {
+        if (!tab.incognito && !this.isRestrictedUrl(tab.url)) {
           tabs.push({
             tabId: tab.id,
             url: tab.url,
             title: tab.title || '',
-            faviconUrl: tab.favIconUrl || '',
+            faviconUrl: MySyncPolicy.sanitizeFaviconUrl(tab.favIconUrl || ''),
             windowId: tab.windowId,
             pinned: tab.pinned,
             discarded: tab.discarded,
@@ -902,11 +925,8 @@ class PopupController {
   }
 
   isRestrictedUrl(url) {
-    if (!url) return true;
-    const restrictedSchemes = [
-      'chrome://', 'chrome-extension://', 'moz-extension://', 'about:', 'file://', 'edge://', 'opera://'
-    ];
-    return restrictedSchemes.some((scheme) => url.startsWith(scheme));
+    // Shared allowlist (http/https only); see shared/policy.js.
+    return MySyncPolicy.isRestrictedUrl(url);
   }
 
   async testServerHealth() {
@@ -942,9 +962,13 @@ class PopupController {
     try {
       const response = await ext.runtime.sendMessage({ type: 'REFRESH_FROM_SERVER' });
       this.shouldPingHeartbeat = true;
-      if (response?.success) {
+      if (response?.success && !response.result?.error && !response.result?.skipped) {
         await this.updateRemoteDevices();
         this.showSuccessToast('List updated from server');
+      } else if (response?.success) {
+        this.showError(response.result?.error
+          ? 'Refresh failed: ' + response.result.error
+          : 'Sync already in progress; list may be stale.');
       } else {
         this.showError(response?.error || 'Refresh failed');
       }
@@ -957,6 +981,11 @@ class PopupController {
   }
 
   async openTab(url) {
+    if (!MySyncPolicy.isOpenableUrl(url)) {
+      // javascript:/data:/file:/extension URLs from synced data stay inert.
+      this.showError('This link type cannot be opened from MySync.');
+      return;
+    }
     try {
       await ext.tabs.create({ url, active: true });
       window.close();
@@ -1058,7 +1087,7 @@ class PopupController {
     if (typeof bindTabFaviconImg === 'function') {
       bindTabFaviconImg(favicon, item.favicon_url || item.faviconUrl, item.url);
     } else {
-      favicon.src = item.favicon_url || item.faviconUrl || '';
+      favicon.src = MySyncPolicy.sanitizeFaviconUrl(item.favicon_url || item.faviconUrl || '');
     }
     div.appendChild(favicon);
 
@@ -1234,25 +1263,13 @@ class PopupController {
   }
 
   async mergeRemoteTabs(incomingDevices, sinceVersion) {
-    if (!sinceVersion || sinceVersion <= 0) {
-      await this.storage.setRemoteTabs(incomingDevices);
-      return;
-    }
     const existing = await this.storage.getRemoteTabs();
-    // DB reset detection: no overlapping device IDs means stale cache
-    if (existing && existing.length > 0 && incomingDevices && incomingDevices.length > 0) {
-      const cachedIds = new Set(existing.map((d) => d.device_id));
-      const anyOverlap = incomingDevices.some((d) => cachedIds.has(d.device_id));
-      if (!anyOverlap) {
-        await this.storage.setRemoteTabs(incomingDevices);
-        return;
-      }
-    }
-    const byId = new Map((existing || []).map((d) => [d.device_id, d]));
-    (incomingDevices || []).forEach((device) => {
-      byId.set(device.device_id, device);
-    });
-    await this.storage.setRemoteTabs(Array.from(byId.values()));
+    const merged = MySyncPolicy.mergeRemoteDevices(
+      existing,
+      incomingDevices,
+      sinceVersion
+    );
+    await this.storage.setRemoteTabs(merged);
   }
 
   cleanup() {

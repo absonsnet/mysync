@@ -23,6 +23,7 @@ module.exports = (env, argv) => {
     entry: {
       'src/background/background': [
         './shared/logger.js',
+        './shared/policy.js',
         './shared/api-client.js',
         './shared/storage.js',
         './src/background/sync-manager.js',

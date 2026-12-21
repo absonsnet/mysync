@@ -1,6 +1,10 @@
 // Tab Manager - Handles tab events and state management
+/* global MySyncPolicy */
 (function (globalScope) {
   const ext = typeof browser !== 'undefined' ? browser : chrome;
+  const policy = globalScope.MySyncPolicy || {};
+  const isRestrictedUrl = policy.isRestrictedUrl || (() => true);
+  const sanitizeFaviconUrl = policy.sanitizeFaviconUrl || (() => '');
 
   class TabManager {
   constructor(backgroundService) {
@@ -11,6 +15,34 @@
     this.isProcessing = false;
     this.tabCache = new Map();
     this.tabCacheSaveTimeout = null;
+    /**
+     * Promise-chain mutex serializing every queued-events mutation.
+     * storeTabEvent/removeUploadedEvents/clearEventQueue each do a
+     * read-modify-write of the same storage key; without serialization a
+     * tab event landing during an upload's removal pass could be lost, or
+     * an uploaded event could reappear.
+     */
+    this._queueChain = Promise.resolve();
+  }
+
+  _withQueueLock(fn) {
+    const run = () => fn();
+    const result = this._queueChain.then(run, run);
+    this._queueChain = result.then(
+      () => {},
+      () => {}
+    );
+    return result;
+  }
+
+  /** Drop all in-memory derived state (purge/revoke/disconnect reset). */
+  resetInMemory() {
+    this.eventQueue = [];
+    this.tabCache.clear();
+    if (this.tabCacheSaveTimeout) {
+      clearTimeout(this.tabCacheSaveTimeout);
+      this.tabCacheSaveTimeout = null;
+    }
   }
 
   async initialize() {
@@ -19,9 +51,13 @@
     // Load existing tab state from storage
     await this.loadTabState();
     await this.loadTabCache();
-    
-    // Perform initial snapshot of current tabs
-    await this.captureCurrentSnapshot();
+
+    // Initial snapshot only when paired: an unpaired/disconnected browser
+    // must not accumulate tab state that a later pairing would inherit.
+    const config = await this.storage.getConfig();
+    if (config.serverUrl && config.deviceToken) {
+      await this.captureCurrentSnapshot();
+    }
   }
 
   buildUpdateTriggers(changeInfo) {
@@ -40,8 +76,15 @@
   }
 
   async handleTabEvent(eventType, tab, changeInfo) {
+    // Incognito tabs never sync, in any form.
+    if (tab && tab.incognito) {
+      return;
+    }
     if (eventType === 'removed') {
       await this.handleTabRemoved(tab);
+      return;
+    }
+    if (isRestrictedUrl(tab && tab.url)) {
       return;
     }
 
@@ -54,7 +97,7 @@
       eventType: this.mapEventType(eventType),
       url: tab.url,
       title: tab.title || '',
-      faviconUrl: tab.favIconUrl || '',
+      faviconUrl: sanitizeFaviconUrl(tab.favIconUrl || ''),
       windowId: tab.windowId,
       tabCorrelationId: correlationId,
       clientTabId: tabIdNum,
@@ -69,6 +112,9 @@
   }
 
   async handleTabActivated(tab) {
+    if (!tab || tab.incognito || isRestrictedUrl(tab.url)) {
+      return;
+    }
     this.updateTabCache(tab);
     const correlationId = await this.generateCorrelationId(tab);
     // Focus-only: updates tabs_current / last_active_at on the server without a tab_history row.
@@ -77,7 +123,7 @@
       eventType: 'focus',
       url: tab.url,
       title: tab.title || '',
-      faviconUrl: tab.favIconUrl || '',
+      faviconUrl: sanitizeFaviconUrl(tab.favIconUrl || ''),
       windowId: tab.windowId,
       tabCorrelationId: correlationId,
       clientTabId: tabIdNum,
@@ -90,7 +136,9 @@
   async handleTabRemoved(tabInfo) {
     const tabId = tabInfo?.id;
     const cached = tabId ? this.tabCache.get(tabId) : null;
-    if (!cached || !cached.url) {
+    // Incognito tabs are never cached, so a removal with no cache entry (or
+    // a restricted URL) produces no event.
+    if (!cached || !cached.url || cached.incognito || isRestrictedUrl(cached.url)) {
       return;
     }
 
@@ -118,14 +166,17 @@
       const tabs = [];
 
       for (const window of windows) {
+        if (window.incognito) {
+          continue;
+        }
         for (const tab of window.tabs) {
-          if (!this.backgroundService.isRestrictedUrl(tab.url)) {
+          if (!tab.incognito && !isRestrictedUrl(tab.url)) {
             this.updateTabCache(tab);
             tabs.push({
               tabId: tab.id,
               url: tab.url,
               title: tab.title || '',
-              faviconUrl: tab.favIconUrl || '',
+              faviconUrl: sanitizeFaviconUrl(tab.favIconUrl || ''),
               windowId: tab.windowId,
               pinned: tab.pinned,
               discarded: tab.discarded,
@@ -147,13 +198,18 @@
   }
 
   async getQueuedEvents() {
-    const storedEvents = await this.storage.getQueuedEvents() || [];
-    return storedEvents;
+    // Serialized with mutations so a reader never observes a half-applied
+    // read-modify-write from a concurrent store/remove.
+    return this._withQueueLock(async () => {
+      return (await this.storage.getQueuedEvents()) || [];
+    });
   }
 
   async clearEventQueue() {
-    this.eventQueue = [];
-    await this.storage.clearQueuedEvents();
+    return this._withQueueLock(async () => {
+      this.eventQueue = [];
+      await this.storage.clearQueuedEvents();
+    });
   }
 
   /**
@@ -164,6 +220,10 @@
    * is not mistaken for the uploaded copy and dropped.
    */
   async removeUploadedEvents(uploaded, keepIndexes) {
+    return this._withQueueLock(() => this._removeUploadedEventsLocked(uploaded, keepIndexes));
+  }
+
+  async _removeUploadedEventsLocked(uploaded, keepIndexes) {
     const keep = new Set(keepIndexes || []);
     const remaining = [...(await this.storage.getQueuedEvents() || [])];
     (uploaded || []).forEach((event, index) => {
@@ -182,6 +242,10 @@
   }
 
   async storeTabEvent(event) {
+    return this._withQueueLock(() => this._storeTabEventLocked(event));
+  }
+
+  async _storeTabEventLocked(event) {
     try {
       const storedEvents = await this.storage.getQueuedEvents() || [];
       const cid = event.tabCorrelationId || '';
@@ -249,13 +313,13 @@
   }
 
   updateTabCache(tab) {
-    if (!tab || tab.id == null || !tab.url) {
+    if (!tab || tab.id == null || !tab.url || tab.incognito || isRestrictedUrl(tab.url)) {
       return;
     }
     this.tabCache.set(tab.id, {
       url: tab.url,
       title: tab.title || '',
-      faviconUrl: tab.favIconUrl || '',
+      faviconUrl: sanitizeFaviconUrl(tab.favIconUrl || ''),
       windowId: tab.windowId
     });
     this.queueTabCacheSave();
@@ -266,8 +330,11 @@
       const cached = await this.storage.getTabCache();
       if (cached && typeof cached === 'object') {
         Object.entries(cached).forEach(([id, value]) => {
-          if (value && value.url) {
-            this.tabCache.set(Number(id), value);
+          if (value && value.url && !value.incognito && !isRestrictedUrl(value.url)) {
+            this.tabCache.set(Number(id), {
+              ...value,
+              faviconUrl: sanitizeFaviconUrl(value.faviconUrl || '')
+            });
           }
         });
       }
@@ -352,8 +419,8 @@
 
       for (const window of windows) {
         totalTabs += window.tabs.length;
-        restrictedTabs += window.tabs.filter(tab => 
-          this.backgroundService.isRestrictedUrl(tab.url)
+        restrictedTabs += window.tabs.filter(tab =>
+          window.incognito || tab.incognito || isRestrictedUrl(tab.url)
         ).length;
       }
 

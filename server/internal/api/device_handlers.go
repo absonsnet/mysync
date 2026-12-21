@@ -2,17 +2,42 @@ package api
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
-	"strconv"
+	"strings"
 	"time"
 
 	"mysync-server/internal/models"
 
 	"github.com/gorilla/mux"
 )
+
+// refreshDeviceToken handles POST /devices/refresh-token. Authenticated
+// with the current device token; mints a replacement for the same
+// user/device and revokes the presented token atomically, so a leaked or
+// ageing token can be rotated without re-pairing. Returns
+// {device_token, device_id, expires_at (RFC3339)}. The old token is dead
+// the moment this succeeds — including for realtime revalidation, so
+// clients should reconnect streams with the new token.
+func (r *Router) refreshDeviceToken(w http.ResponseWriter, req *http.Request) {
+	userID := getUserID(req.Context())
+	deviceID := getDeviceID(req.Context())
+	oldToken := getDeviceToken(req.Context())
+	if userID == "" || deviceID == "" || oldToken == "" {
+		writeSimpleUnauthorized(w, "Authorization header required")
+		return
+	}
+	response, err := r.authService.RotateDeviceToken(userID, deviceID, oldToken)
+	if err != nil {
+		// Revoked device / already-rotated token racing this request.
+		writeDeviceAuthFailure(w, err)
+		return
+	}
+	writeJSON(w, response)
+}
 
 // listDevices handles GET /devices
 func (r *Router) listDevices(w http.ResponseWriter, req *http.Request) {
@@ -46,6 +71,7 @@ func (r *Router) updateDevice(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	payload.DeviceName = sanitizeDeviceName(payload.DeviceName)
 	if payload.DeviceName == "" {
 		writeError(w, "Device name is required", http.StatusBadRequest)
 		return
@@ -91,7 +117,7 @@ func (r *Router) revokeDevice(w http.ResponseWriter, req *http.Request) {
 			writeError(w, "Device not found", http.StatusNotFound)
 			return
 		}
-		log.Printf("Failed to revoke device %s: %v", targetID, err)
+		log.Printf("Failed to revoke device: %v", err)
 		writeError(w, "Database error", http.StatusInternalServerError)
 		return
 	}
@@ -118,18 +144,40 @@ func (r *Router) getHistory(w http.ResponseWriter, req *http.Request) {
 	deviceID := req.URL.Query().Get("device_id")
 	fromStr := req.URL.Query().Get("from")
 	toStr := req.URL.Query().Get("to")
-	limitStr := req.URL.Query().Get("limit")
 	cursor := req.URL.Query().Get("cursor")
 
-	// Set defaults
-	limit := 50
-	if limitStr != "" {
-		if l, err := strconv.Atoi(limitStr); err == nil && l > 0 && l <= 1000 {
-			limit = l
+	// Strict parameter validation: invalid limit/from/to/cursor is a 400,
+	// not a silently-defaulted query. v1.2.0 sends limit 200/500/1000 and
+	// passes next_cursor back verbatim, so this cannot break it.
+	limit, ok := parseLimitParam(req.URL.Query(), "limit", 50, 1, 1000)
+	if !ok {
+		writeError(w, "Invalid limit parameter", http.StatusBadRequest)
+		return
+	}
+	var fromTime, toTime *time.Time
+	if fromStr != "" {
+		t, ok := parseFilterTimeStrict(fromStr)
+		if !ok {
+			writeError(w, "Invalid from parameter", http.StatusBadRequest)
+			return
 		}
+		fromTime = &t
+	}
+	if toStr != "" {
+		t, ok := parseFilterTimeStrict(toStr)
+		if !ok {
+			writeError(w, "Invalid to parameter", http.StatusBadRequest)
+			return
+		}
+		toTime = &t
+	}
+	cur, err := parseHistoryCursor(cursor)
+	if err != nil {
+		writeError(w, "Invalid cursor parameter", http.StatusBadRequest)
+		return
 	}
 
-	history, nextCursor, err := r.getHistoryForUser(userID, deviceID, fromStr, toStr, limit, cursor)
+	history, nextCursor, err := r.getHistoryForUser(userID, deviceID, fromTime, toTime, limit, cur)
 	if err != nil {
 		log.Printf("Failed to get history: %v", err)
 		writeError(w, "Database error", http.StatusInternalServerError)
@@ -278,39 +326,87 @@ func (r *Router) getDevicesForUser(userID string) ([]models.Device, error) {
 	return devices, nil
 }
 
-func (r *Router) getHistoryForUser(userID, deviceID, fromStr, toStr string, limit int, cursor string) ([]models.TabHistory, string, error) {
+// historyCursor is a keyset position in (occurred_at DESC, id DESC) order.
+// The id tie-break is what fixes same-timestamp rows being skipped between
+// pages: the old cursor was a bare timestamp with occurred_at < cursor, so
+// every other row sharing the page-boundary timestamp vanished.
+type historyCursor struct {
+	occurredAt time.Time
+	id         string // empty for a legacy bare-timestamp cursor
+	legacy     bool
+}
+
+// encodeHistoryCursor renders the opaque cursor clients pass back verbatim
+// (v1.2.0 stores next_cursor and returns it unchanged, so the format is
+// free to change; the v2. prefix versions it).
+func encodeHistoryCursor(t time.Time, id string) string {
+	raw := t.UTC().Format(time.RFC3339Nano) + "|" + id
+	return "v2." + base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// parseHistoryCursor accepts the v2 keyset cursor and, for a cursor minted
+// by an older server and still held by a client across the upgrade, the
+// legacy bare RFC3339 timestamp (old semantics: strictly before it).
+func parseHistoryCursor(cursor string) (*historyCursor, error) {
+	if cursor == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(cursor, "v2.") {
+		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(cursor, "v2."))
+		if err != nil {
+			return nil, err
+		}
+		parts := strings.SplitN(string(raw), "|", 2)
+		if len(parts) != 2 || parts[1] == "" {
+			return nil, fmt.Errorf("malformed cursor")
+		}
+		t, err := time.Parse(time.RFC3339Nano, parts[0])
+		if err != nil {
+			return nil, err
+		}
+		return &historyCursor{occurredAt: t, id: parts[1]}, nil
+	}
+	if t, ok := parseFilterTimeStrict(cursor); ok {
+		return &historyCursor{occurredAt: t, legacy: true}, nil
+	}
+	return nil, fmt.Errorf("malformed cursor")
+}
+
+func (r *Router) getHistoryForUser(userID, deviceID string, fromTime, toTime *time.Time, limit int, cursor *historyCursor) ([]models.TabHistory, string, error) {
 	query := `
-		SELECT id, user_id, device_id, event_type, url, title, favicon_url, window_id, 
+		SELECT id, user_id, device_id, event_type, url, title, favicon_url, window_id,
 			   tab_correlation_id, occurred_at, size_bytes, COALESCE(update_triggers, '')
 		FROM tab_history
 		WHERE user_id = ?
 	`
 	args := []interface{}{userID}
 
-	// Add device filter
 	if deviceID != "" {
 		query += " AND device_id = ?"
 		args = append(args, deviceID)
 	}
-
-	// Add time range filters
-	if fromStr != "" {
+	if fromTime != nil {
 		query += " AND occurred_at >= ?"
-		args = append(args, parseFilterTime(fromStr))
+		args = append(args, *fromTime)
 	}
-	if toStr != "" {
+	if toTime != nil {
 		query += " AND occurred_at <= ?"
-		args = append(args, parseFilterTime(toStr))
+		args = append(args, *toTime)
+	}
+	if cursor != nil {
+		if cursor.legacy {
+			query += " AND occurred_at < ?"
+			args = append(args, cursor.occurredAt)
+		} else {
+			// Keyset: strictly after the cursor row in
+			// (occurred_at DESC, id DESC) order.
+			query += " AND (occurred_at < ? OR (occurred_at = ? AND id < ?))"
+			args = append(args, cursor.occurredAt, cursor.occurredAt, cursor.id)
+		}
 	}
 
-	// Add cursor for pagination
-	if cursor != "" {
-		query += " AND occurred_at < ?"
-		args = append(args, parseFilterTime(cursor))
-	}
-
-	query += " ORDER BY occurred_at DESC LIMIT ?"
-	args = append(args, limit+1) // Get one extra to check if there are more results
+	query += " ORDER BY occurred_at DESC, id DESC LIMIT ?"
+	args = append(args, limit+1) // one extra to detect a next page
 
 	rows, err := r.db.Query(query, args...)
 	if err != nil {
@@ -328,13 +424,15 @@ func (r *Router) getHistoryForUser(userID, deviceID, fromStr, toStr string, limi
 		}
 		history = append(history, item)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
 
-	// Check if there are more results
 	var nextCursor string
 	if len(history) > limit {
-		// Remove the extra item and set cursor to the last item's timestamp
 		history = history[:limit]
-		nextCursor = history[len(history)-1].OccurredAt.UTC().Format(time.RFC3339Nano)
+		last := history[len(history)-1]
+		nextCursor = encodeHistoryCursor(last.OccurredAt, last.ID)
 	}
 
 	return history, nextCursor, nil
