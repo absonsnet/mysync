@@ -1,11 +1,14 @@
 # Changelog
 
-All notable changes to MySync (extension + server; unified `vX.Y.Z` tags
-from 1.3.0 onward). Format loosely follows Keep a Changelog.
+All notable changes to MySync. Extension and server versions are managed
+separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
+[docs/RELEASING.md](docs/RELEASING.md)). Format loosely follows Keep a
+Changelog.
 
 ## [1.3.0] — unreleased
 
-Store submission pending; server deploy first (see
+Extension 1.3.0 and server 1.3.0 (independent numbers that coincide this
+once). Server deployed to production first (see
 [docs/store/release-checklist.md](docs/store/release-checklist.md)).
 Extension 1.2.0 keeps syncing against the new server; one exception —
 1.2.0 cannot *generate* pairing codes against it (see Security) and should

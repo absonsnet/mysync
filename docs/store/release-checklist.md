@@ -1,4 +1,9 @@
-# Release checklist — MySync v1.3.0
+# Release checklist — MySync 1.3.0
+
+> Extension and server now release separately with automatic store
+> publish / production deploy on tag — see
+> [docs/RELEASING.md](../RELEASING.md). This checklist remains the
+> one-time 1.3.0 sequence (screenshots, listing, first submissions).
 
 Order matters: **server first, then tag, then stores.** The new server is
 backward-compatible with the published 1.2.0 extension (sync, invite,

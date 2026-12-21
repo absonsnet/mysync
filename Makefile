@@ -1,9 +1,12 @@
 # MySync Makefile — POSIX shell (Linux/macOS; on Windows use Git Bash or
 # WSL for make targets, or run-server.ps1 to start the server).
 #
-# Version: extension/package.json is the single source of truth
-# (npm run version:sync writes it into the manifests + lockfile).
-# Git tags are unified vX.Y.Z for server + extension.
+# Versions are managed separately (semver x.y.z each):
+#   extension: extension/package.json (npm run version:sync writes it
+#              into the manifests + lockfile), released by ext-vX.Y.Z tags
+#   server:    released by server-vX.Y.Z tags; the tag prefix is routing
+#              only and never appears in the displayed version.
+# See docs/RELEASING.md.
 
 BINARY_NAME := mysync-server
 SERVER_DIR := server
@@ -17,14 +20,14 @@ else
 endif
 
 EXT_VERSION := $(shell node -p "require('./extension/package.json').version" 2>/dev/null || echo 0.0.0)
-VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null || echo "v$(EXT_VERSION)-dev")
+VERSION := $(shell v=$$(git describe --tags --match 'server-v*' --abbrev=0 2>/dev/null); if [ -n "$$v" ]; then echo "$${v#server-}"; else echo "v0.0.0-dev"; fi)
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -s -w -X mysync-server/internal/api.Version=$(VERSION) -X mysync-server/internal/api.Commit=$(COMMIT)
 GO ?= go
 
 .PHONY: help
 help:
-	@echo "MySync Build System (version $(EXT_VERSION), build $(VERSION) $(COMMIT))"
+	@echo "MySync Build System (extension $(EXT_VERSION), server $(VERSION) $(COMMIT))"
 	@echo ""
 	@echo "  make build             server + extension (chrome+firefox)"
 	@echo "  make server            Go server binary (CGO_ENABLED=0)"

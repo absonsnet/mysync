@@ -1,0 +1,163 @@
+name: Extension Release
+
+# Extension train only: pushing ext-vX.Y.Z publishes the extension to the
+# Chrome Web Store and Firefox AMO. It never deploys the server.
+# The tag prefix is routing only; the version itself is plain X.Y.Z and
+# must match extension/package.json. See docs/RELEASING.md.
+on:
+  push:
+    tags: ['ext-v*.*.*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: extension-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Test and package extension
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - name: Tag must match package.json version
+        id: version
+        run: |
+          pkg_version="$(node -p "require('./extension/package.json').version")"
+          if [ "ext-v${pkg_version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} != ext-v${pkg_version} (extension/package.json)"
+            exit 1
+          fi
+          echo "version=${pkg_version}" >> "$GITHUB_OUTPUT"
+      - name: Version consistency
+        working-directory: extension
+        run: npm run version:check
+      - name: Tests
+        run: make test
+      - name: Build extension packages
+        run: |
+          make extension-package
+          make extension-source
+          cd dist && sha256sum mysync-chrome-*.zip mysync-firefox-*.zip mysync-source-*.zip > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension-packages
+          path: dist/
+          retention-days: 7
+
+  github-release:
+    name: GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension-packages
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Extension v${{ needs.build.outputs.version }}
+          files: dist/*
+          generate_release_notes: true
+
+  chrome:
+    name: Publish to Chrome Web Store
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      CHROME_PUBLISHER_ID: ${{ secrets.CHROME_PUBLISHER_ID }}
+      CHROME_EXTENSION_ID: ${{ secrets.CHROME_EXTENSION_ID }}
+      CHROME_CLIENT_ID: ${{ secrets.CHROME_CLIENT_ID }}
+      CHROME_CLIENT_SECRET: ${{ secrets.CHROME_CLIENT_SECRET }}
+      CHROME_REFRESH_TOKEN: ${{ secrets.CHROME_REFRESH_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension-packages
+          path: dist
+      - name: Upload and publish via Chrome Web Store API v2
+        run: |
+          set -euo pipefail
+          for v in CHROME_PUBLISHER_ID CHROME_EXTENSION_ID CHROME_CLIENT_ID CHROME_CLIENT_SECRET CHROME_REFRESH_TOKEN; do
+            if [ -z "${!v:-}" ]; then echo "Missing secret: $v"; exit 1; fi
+          done
+          access_token="$(curl -sf -X POST https://oauth2.googleapis.com/token \
+            -d client_id="$CHROME_CLIENT_ID" \
+            -d client_secret="$CHROME_CLIENT_SECRET" \
+            -d refresh_token="$CHROME_REFRESH_TOKEN" \
+            -d grant_type=refresh_token | jq -r .access_token)"
+          item="publishers/${CHROME_PUBLISHER_ID}/items/${CHROME_EXTENSION_ID}"
+          auth="Authorization: Bearer ${access_token}"
+
+          echo "Uploading mysync-chrome-${VERSION}.zip"
+          upload="$(curl -sf -X POST -H "$auth" -H 'Content-Type: application/zip' \
+            -T "dist/mysync-chrome-${VERSION}.zip" \
+            "https://chromewebstore.googleapis.com/upload/v2/${item}:upload")"
+          echo "$upload" | jq .
+          state="$(echo "$upload" | jq -r .uploadState)"
+          tries=0
+          while [ "$state" = "IN_PROGRESS" ] && [ "$tries" -lt 30 ]; do
+            sleep 10; tries=$((tries + 1))
+            state="$(curl -sf -H "$auth" \
+              "https://chromewebstore.googleapis.com/v2/${item}:fetchStatus" \
+              | jq -r .lastAsyncUploadState)"
+            echo "Upload state: $state"
+          done
+          if [ "$state" != "SUCCEEDED" ]; then
+            echo "Chrome upload did not succeed (state=$state)"; exit 1
+          fi
+
+          echo "Submitting for publish (100% on approval)"
+          publish="$(curl -sf -X POST -H "$auth" -H 'Content-Type: application/json' \
+            -d '{"publishType":"DEFAULT_PUBLISH","deployInfos":[{"deployPercentage":100}],"skipReview":false,"blockOnWarnings":false}' \
+            "https://chromewebstore.googleapis.com/v2/${item}:publish")"
+          echo "$publish" | jq .
+
+  firefox:
+    name: Publish to Firefox AMO
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+      AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension-packages
+          path: dist
+      - name: Submit listed version with source code via web-ext
+        run: |
+          set -euo pipefail
+          for v in AMO_JWT_ISSUER AMO_JWT_SECRET; do
+            if [ -z "${!v:-}" ]; then echo "Missing secret: $v"; exit 1; fi
+          done
+          mkdir -p firefox-build
+          unzip -q "dist/mysync-firefox-${VERSION}.zip" -d firefox-build
+          npx --yes web-ext@10 sign \
+            --source-dir firefox-build \
+            --channel listed \
+            --amo-metadata docs/store/amo-metadata.json \
+            --upload-source-code "dist/mysync-source-${VERSION}.zip" \
+            --approval-timeout 0 \
+            --api-key "$AMO_JWT_ISSUER" \
+            --api-secret "$AMO_JWT_SECRET"
