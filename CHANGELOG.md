@@ -79,6 +79,11 @@ be updated.
 
 ### Fixed
 
+- Bookmark orphan-sweep zero-overlap guard actually fires now (it judged
+  overlap after mapping the incoming server nodes, so it could never
+  trigger), and its warning state reaches the options page.
+- Server migration order: databases predating device revocation upgrade
+  cleanly instead of failing on a missing column.
 - Event-queue races that could lose or resurrect tab events; incremental
   tab merge dropping other devices; theme setting not persisting; several
   settings that were saved but not honoured; favicon fallback that
