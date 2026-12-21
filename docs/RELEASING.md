@@ -59,7 +59,8 @@ tag; bump to a fresh patch version instead.
 3. `.github/workflows/server-release.yml` runs automatically: tests,
    cross-compiled binaries, GitHub Release, then an HMAC-signed call to
    the production deploy webhook. The webhook receiver only accepts
-   `server-vX.Y.Z` refs; `deploy/mysync_deploy.sh` checks out that exact
+   `server-vX.Y.Z` refs and passes the tag to the deploy script
+   (`~/scripts/mysync_deploy.sh` on the VPS), which checks out that exact
    tag, builds to a temporary binary, backs up the live binary, swaps,
    restarts, verifies `/healthz` reports the new version and commit, and
    rolls back on failure. The workflow then verifies the public healthz.
@@ -103,11 +104,13 @@ Repository → Settings → Secrets and variables → Actions:
 
 No new server environment variables are needed. On the VPS:
 
-1. Install the new deploy script and webhook config from this repo:
-   `deploy/mysync_deploy.sh` → `~/scripts/mysync_deploy.sh` (executable),
-   `deploy/mysync_webhook.json` → the webhook receiver's config, with
-   `REPLACE_WITH_DEPLOY_WEBHOOK_SECRET` replaced by the same value as the
-   GitHub `DEPLOY_WEBHOOK_SECRET`. Restart the webhook receiver.
+1. Update `~/scripts/mysync_deploy.sh` and the webhook receiver config on
+   the VPS (both live outside this repo, per the VPS layout): the receiver
+   regex accepts only `^refs/tags/server-v[0-9]+\.[0-9]+\.[0-9]+$`, passes
+   the payload `ref` as the script's first argument, and its HMAC secret
+   equals the GitHub `DEPLOY_WEBHOOK_SECRET`. The script validates the
+   tag, checks it out instead of `main`, and rolls back on healthz
+   failure. Restart the webhook receiver.
 2. Remove the repository's direct GitHub webhook (Settings → Webhooks)
    that points at `/deploy`. Deploys now arrive only from the tested
    `server-release` workflow; a direct webhook would fire in parallel,
