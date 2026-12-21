@@ -2,14 +2,14 @@
 
 All notable changes to MySync. Extension and server versions are managed
 separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
-[docs/RELEASING.md](docs/RELEASING.md)). Format loosely follows Keep a
+[RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
 ## [1.3.0] — unreleased
 
 Extension 1.3.0 and server 1.3.0 (independent numbers that coincide this
 once). Server deployed to production first (see
-[docs/store/release-checklist.md](docs/store/release-checklist.md)).
+[release-checklist.md](release-checklist.md)).
 Extension 1.2.0 keeps syncing against the new server; one exception —
 1.2.0 cannot *generate* pairing codes against it (see Security) and should
 be updated.
@@ -50,7 +50,7 @@ be updated.
   bookmark changes from another device arrived only on manual sync).
 - Device token rotation: tokens refresh automatically before expiry.
 - Server `backup` subcommand (SQLite `VACUUM INTO`, safe while running),
-  sample nginx config (`deploy/nginx-mysync.conf`), GitHub Actions CI and
+  sample nginx config (now in `docs/self-hosting.md`), GitHub Actions CI and
   tag-driven release workflow.
 - Documentation: privacy policy, security model, backup/restore/upgrade
   runbook, store listing/checklists; README and extension README corrected

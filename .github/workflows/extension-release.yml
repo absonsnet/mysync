@@ -156,7 +156,7 @@ jobs:
           npx --yes web-ext@10 sign \
             --source-dir firefox-build \
             --channel listed \
-            --amo-metadata docs/store/amo-metadata.json \
+            --amo-metadata docs/amo-metadata.json \
             --upload-source-code "dist/mysync-source-${VERSION}.zip" \
             --approval-timeout 0 \
             --api-key "$AMO_JWT_ISSUER" \

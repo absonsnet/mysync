@@ -25,7 +25,7 @@ services:
       # A literal * is ignored outside dev mode (startup warning).
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
       # Behind nginx: TRUST_PROXY=true and nginx must append X-Forwarded-For
-      # (see deploy/nginx-mysync.conf). DEV_MODE must stay false in public.
+      # (see docs/self-hosting.md). DEV_MODE must stay false in public.
       - TRUST_PROXY=${TRUST_PROXY:-false}
       - DEV_MODE=${DEV_MODE:-false}
       - SMTP_HOST=${SMTP_HOST:-}

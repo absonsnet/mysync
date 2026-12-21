@@ -89,7 +89,7 @@ extension-source:
 	@mkdir -p $(DIST_DIR)
 	@rm -f $(DIST_DIR)/mysync-source-$(EXT_VERSION).zip
 	zip -qr $(DIST_DIR)/mysync-source-$(EXT_VERSION).zip \
-		BUILDING.md LICENSE THIRD-PARTY-LICENSES.txt \
+		docs/BUILDING.md LICENSE THIRD-PARTY-LICENSES.txt \
 		extension/src extension/shared extension/icons extension/scripts \
 		extension/manifest.json extension/manifest.chrome.json extension/manifest.firefox.json \
 		extension/package.json extension/package-lock.json extension/webpack.config.js \

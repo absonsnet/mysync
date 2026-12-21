@@ -16,7 +16,7 @@ operates. There is no MySync cloud account and no third-party sync service:
 the extension only ever talks to the server URL you configure.
 
 **Status:** in daily use and published in both stores. Current extension
-version is 1.3.0 (see [CHANGELOG.md](CHANGELOG.md)); server and extension
+version is 1.3.0 (see [docs/CHANGELOG.md](docs/CHANGELOG.md)); server and extension
 share unified `vX.Y.Z` release tags. Data formats are stable within a major
 version; the server migrates its SQLite schema additively on startup.
 
@@ -167,7 +167,7 @@ template.
 | `BOOTSTRAP_EMAIL` | `admin@localhost` | Identity attached to the first-boot bootstrap invite. |
 | `ALLOWED_ORIGINS` | *(empty)* | Extra CORS origins (comma-separated). Browser-extension origins (`chrome-extension://`, `moz-extension://`) are always allowed, so the extension needs nothing listed. Empty does **not** mean allow-all; a literal `*` is ignored outside dev mode with a startup warning. |
 | `DEV_MODE` | `false` | **Local only.** Magic-link pairs any email instantly. Never enable publicly. |
-| `TRUST_PROXY` | `false` | Set `true` only behind a reverse proxy that appends `X-Forwarded-For` (see `deploy/nginx-mysync.conf`) and where the server port is not directly reachable. Used for rate-limit client IPs and the localhost-only `/metrics` gate. |
+| `TRUST_PROXY` | `false` | Set `true` only behind a reverse proxy that appends `X-Forwarded-For` (see [docs/self-hosting.md](docs/self-hosting.md)) and where the server port is not directly reachable. Used for rate-limit client IPs and the localhost-only `/metrics` gate. |
 | `QUOTA_LIMIT_MB` | `100` | Per-user storage cap for synced history data. |
 | `TOKEN_TTL` | `720h` (30 days) | Device token lifetime; the extension rotates tokens before expiry. |
 | `MAX_BODY_BYTES` | `2097152` (2 MiB) | Largest accepted request body; larger uploads get `413`. Keep nginx `client_max_body_size` aligned. |
@@ -190,9 +190,10 @@ docker compose up -d --build
 curl http://127.0.0.1:8787/healthz
 ```
 
-**Reverse proxy:** [`deploy/nginx-mysync.conf`](deploy/nginx-mysync.conf) is
-a complete sample — TLS, `X-Forwarded-For` append, WebSocket/SSE upgrade
-headers with buffering off on `/realtime/`, and `/metrics` never proxied.
+**Reverse proxy:** [docs/self-hosting.md](docs/self-hosting.md) has a
+complete nginx sample — TLS, `X-Forwarded-For` append, WebSocket/SSE
+upgrade headers with buffering off on `/realtime/`, and `/metrics` never
+proxied.
 Adjust `server_name` and certificate paths, set `TRUST_PROXY=true` and
 `DOMAIN=` in the server env, and keep the server bound to localhost.
 
@@ -233,7 +234,7 @@ are additive and idempotent and run on startup; `mysync-server migrate up`
 applies them explicitly and `migrate status` reports the database path.
 Server upgrades are backward-compatible with the published extension —
 deploy the server first, then update extensions (see
-[docs/store/release-checklist.md](docs/store/release-checklist.md)).
+[docs/release-checklist.md](docs/release-checklist.md)).
 
 ## Security Model
 
@@ -245,7 +246,7 @@ Read this before trusting an instance with your browsing data.
   otherwise — can read them. There is no end-to-end encryption. Only pair
   with a server whose operator you trust with your browsing history, and
   protect the database file/backups accordingly. See
-  [PRIVACY.md](PRIVACY.md).
+  [docs/PRIVACY.md](docs/PRIVACY.md).
 - **Transport:** TLS is required in production and is terminated at your
   reverse proxy; the server itself is HTTP-only and must stay bound to
   localhost/private interfaces.
@@ -291,8 +292,8 @@ make release             # tests + zips + server binaries + SHA256SUMS in dist/
 fails on drift. Chrome and Firefox build into separate
 `extension/dist-chrome/` and `extension/dist-firefox/` directories, and the
 packaging target verifies each zip contains the right browser's manifest at
-the right version. See [BUILDING.md](BUILDING.md) and the store checklists
-in [docs/store/](docs/store/).
+the right version. See [docs/BUILDING.md](docs/BUILDING.md), [docs/RELEASING.md](docs/RELEASING.md),
+and the store checklists in [docs/](docs/).
 
 ## Troubleshooting
 
@@ -308,7 +309,7 @@ in [docs/store/](docs/store/).
 - **Sync works but is not real-time.** Polling is carrying it; the
   WebSocket/SSE path is blocked. Behind nginx, `/realtime/` needs the
   upgrade headers and `proxy_buffering off` from
-  `deploy/nginx-mysync.conf`. Check the extension options page status and
+  the nginx example in [docs/self-hosting.md](docs/self-hosting.md). Check the extension options page status and
   the server log for realtime connection entries.
 - **CORS errors in the extension console.** Leave `ALLOWED_ORIGINS` empty —
   extension origins are always allowed. A legacy `*` is ignored in
@@ -338,7 +339,7 @@ starting point. Third-party license notices are in
 
 ## License
 
-AGPL-3.0 — see [LICENSE](LICENSE). Privacy policy: [PRIVACY.md](PRIVACY.md).
+AGPL-3.0 — see [LICENSE](LICENSE). Privacy policy: [docs/PRIVACY.md](docs/PRIVACY.md).
 
 **Questions?** Open an issue at
 <https://github.com/absonsnet/mysync/issues> or write to

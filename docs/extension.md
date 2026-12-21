@@ -108,7 +108,7 @@ periodic polling.
 
 The extension contacts only the server URL you configure (plus opening the
 project GitHub page if you click Help). No analytics, ads, trackers, or
-third-party favicon service. See [../PRIVACY.md](../PRIVACY.md).
+third-party favicon service. See [PRIVACY.md](PRIVACY.md).
 
 ## Pairing
 
@@ -158,4 +158,4 @@ From the repo root, `make extension-package` builds both and writes
 versioned, manifest-verified zips to `dist/`; `make extension-source`
 writes the AMO source zip. `package.json` is the version source of truth —
 bump it there and run `npm run version:sync`. See
-[../BUILDING.md](../BUILDING.md) and [../docs/store/](../docs/store/).
+[BUILDING.md](BUILDING.md) and the store checklists in this folder.

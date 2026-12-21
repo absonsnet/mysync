@@ -54,7 +54,7 @@ optional, skip unless designed.
    screenshots above, category, homepage, support email.
 3. Privacy tab: single-purpose statement, per-permission justifications,
    and data-use disclosures from `listing.md`; privacy policy URL →
-   PRIVACY.md (repo link or hosted copy).
+   docs/PRIVACY.md (repo link or hosted copy).
 4. Distribution: visibility/regions as before; submit for review.
 5. After approval, install the store build on a clean profile and pair it
    against the production server before announcing.
@@ -64,7 +64,7 @@ optional, skip unless designed.
 1. Developer hub → MySync → Upload new version →
    `dist/mysync-firefox-1.3.0.zip`.
 2. Upload source code when prompted: `dist/mysync-source-1.3.0.zip`
-   (minified submission). Build instructions are in its `BUILDING.md`.
+   (minified submission). Build instructions are in its `docs/BUILDING.md`.
 3. Listing text/screenshots from `listing.md`; privacy policy link;
    data-collection declaration is already in the manifest
    (`bookmarksInfo`, `browsingActivity`).
