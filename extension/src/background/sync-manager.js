@@ -1,6 +1,8 @@
 // Sync Manager - Handles synchronization with the server
+/* global MySyncPolicy */
 (function (globalScope) {
   const ext = typeof browser !== 'undefined' ? browser : chrome;
+  const policy = globalScope.MySyncPolicy || {};
 
   class SyncManager {
   constructor(backgroundService) {
@@ -46,6 +48,35 @@
     }
   }
 
+  /** Stop pending debounce/retry timers (disconnect/revoke/purge reset). */
+  stopTimers() {
+    if (this.syncTimeout) {
+      clearTimeout(this.syncTimeout);
+      this.syncTimeout = null;
+    }
+    if (this.retryTimeout) {
+      clearTimeout(this.retryTimeout);
+      this.retryTimeout = null;
+    }
+  }
+
+  /** Drop in-memory derived state (purge/revoke/disconnect reset). */
+  resetInMemory() {
+    this.stopTimers();
+    this.isSyncing = false;
+    this.lastSyncTime = null;
+    this.lastServerVersion = 0;
+    this.syncBackoffMs = 1000;
+    this._lastSnapshotSignature = null;
+    this._lastHistoryCacheAt = 0;
+    this._lastRemoteTabsAt = 0;
+    this._forceFullSync = false;
+    this._persistedRateLimitUntil = 0;
+    if (this.apiClient) {
+      this.apiClient.observedServerEpoch = null;
+    }
+  }
+
   async queueSync() {
     // Debounce sync requests to avoid excessive API calls
     if (this.syncTimeout) {
@@ -74,6 +105,23 @@
     // runs: the user pressed the button.
     if (config.syncEnabled === false && options.manual !== true) {
       return { skipped: true, disabled: true };
+    }
+
+    // Always talk to the stored (serverUrl, token) pair together, even if
+    // this context's client was configured before a settings change.
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
+
+    // Rotate the token before it expires (throttled; no-op when fresh).
+    if (policy.refreshTokenIfNeeded) {
+      try {
+        const refreshed = await policy.refreshTokenIfNeeded(this.storage, this.apiClient);
+        if (refreshed && this.backgroundService &&
+            typeof this.backgroundService.onTokenRefreshed === 'function') {
+          this.backgroundService.onTokenRefreshed(refreshed);
+        }
+      } catch (e) {
+        logger.warn('Device token refresh failed; continuing with current token:', e);
+      }
     }
 
     // Server told us to back off. Every caller (fast loop, alarms, SSE nudge,
@@ -236,7 +284,11 @@
     // event apply order matches client navigation order.
     const snapshot = await this.tabManager.captureCurrentSnapshot();
     let snapshotDidUpload = false;
-    if (snapshot.length > 0) {
+    {
+      // An empty snapshot is a real state (all syncable tabs closed, or only
+      // incognito/restricted tabs open): upload it explicitly with
+      // allow_empty so the server clears this device's live tabs instead of
+      // showing stale ones forever.
       const sig = this.computeSnapshotSignature(snapshot);
       const skipSnapshot =
         !this._forceFullSync &&
@@ -325,14 +377,11 @@
           const hist = await this.apiClient.getHistory({ limit: 1000 });
           const n = Array.isArray(hist?.items) ? hist.items.length : 0;
           this._lastHistoryCacheAt = Date.now();
-          if (n > 0) {
-            await this.storage.setHistoryEventsCache(hist.items);
-            logger.info('[MySync:history] doSync:cache updated', n, 'row(s) from GET /history');
-          } else {
-            logger.warn(
-              '[MySync:history] doSync:GET /history returned 0 items — if History is empty, visit a few http(s) pages and check POST /tabs/events (applied) in service worker'
-            );
-          }
+          // Always replace the cache, including with empty: keeping the old
+          // cache when the server returns nothing would resurrect history
+          // that was cleared/purged on another device.
+          await this.storage.setHistoryEventsCache(hist.items || []);
+          logger.info('[MySync:history] doSync:cache updated', n, 'row(s) from GET /history');
         } catch (e) {
           logger.warn('[MySync:history] doSync: cache refresh failed', e);
         }
@@ -385,7 +434,7 @@
       return { ok: false, skipped: true };
     }
 
-    this.apiClient.setServerUrl(config.serverUrl);
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
     const now = new Date().toISOString();
     try {
       const health = await this.apiClient.healthCheck();
@@ -534,7 +583,9 @@
     const tryUpload = async (baseVersion) => {
       const payload = {
         version: Date.now(),
-        tabs
+        tabs,
+        // Intentional empty upload only: the captured snapshot really is empty.
+        allowEmpty: tabs.length === 0
       };
       if (baseVersion > 0) {
         payload.baseVersion = baseVersion;
@@ -595,44 +646,20 @@
   }
 
   async mergeRemoteTabs(incomingDevices, sinceVersion) {
-    if (!sinceVersion || sinceVersion <= 0) {
-      await this.storage.setRemoteTabs(incomingDevices);
-      return incomingDevices;
-    }
-
+    // Shared merge (MySyncPolicy.mergeRemoteDevices): full pull replaces,
+    // incremental pull unions by device id and drops gone/empty devices.
     const existing = await this.storage.getRemoteTabs();
-    // If incoming devices share no IDs with cached devices, the server DB
-    // was likely reset — replace cache entirely instead of accumulating stale entries.
-    if (existing && existing.length > 0 && incomingDevices && incomingDevices.length > 0) {
-      const cachedIds = new Set(existing.map((d) => d.device_id));
-      const anyOverlap = incomingDevices.some((d) => cachedIds.has(d.device_id));
-      if (!anyOverlap) {
-        await this.storage.setRemoteTabs(incomingDevices);
-        return incomingDevices;
-      }
-    }
-    const byId = new Map((existing || []).map((device) => [device.device_id, device]));
-    (incomingDevices || []).forEach((device) => {
-      byId.set(device.device_id, device);
-    });
-    const merged = Array.from(byId.values());
+    const merged = policy.mergeRemoteDevices
+      ? policy.mergeRemoteDevices(existing, incomingDevices, sinceVersion)
+      : incomingDevices;
     await this.storage.setRemoteTabs(merged);
     return merged;
   }
 
   isRestrictedHistoryUrl(url) {
-    if (!url || typeof url !== 'string') return true;
-    const restricted = [
-      'chrome://',
-      'chrome-extension://',
-      'moz-extension://',
-      'about:',
-      'file://',
-      'edge://',
-      'opera://',
-      'brave://'
-    ];
-    return restricted.some((p) => url.startsWith(p));
+    // Same allowlist as tabs: only http/https history ever syncs. (The
+    // browser history API itself never returns incognito visits.)
+    return policy.isRestrictedUrl ? policy.isRestrictedUrl(url) : true;
   }
 
   async historySearchRange(startMs, endMs) {
@@ -763,13 +790,14 @@
     if (!config.serverUrl || !config.deviceToken) {
       return { imported: 0, skipped: true };
     }
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
     if (config.historySyncEnabled === false || config.historyBackfillEnabled === false) {
       return { imported: 0, skipped: true };
     }
 
     // Check if already imported (unless forced)
     if (!opts.force) {
-      const alreadyDone = await this.storage.get('browserHistoryImported', false);
+      const alreadyDone = await this.storage.isBrowserHistoryImported(config);
       if (alreadyDone) {
         if (typeof logger !== 'undefined' && logger.info) {
           logger.info('[MySync:history] importBrowserHistory: already imported, skipping');
@@ -817,7 +845,7 @@
     );
 
     if (!items.length) {
-      await this.storage.set('browserHistoryImported', true);
+      await this.storage.markBrowserHistoryImported(config);
       if (typeof logger !== 'undefined' && logger.info) {
         logger.info('[MySync:history] importBrowserHistory: no history items found');
       }
@@ -867,7 +895,7 @@
           });
         }
       }
-      await this.storage.set('browserHistoryImported', true);
+      await this.storage.markBrowserHistoryImported(config);
       if (typeof logger !== 'undefined' && logger.info) {
         logger.info('[MySync:history] importBrowserHistory: complete', {
           totalItems: items.length,
@@ -882,7 +910,7 @@
     // Refresh the history cache so the options page shows the new items
     try {
       const hist = await this.apiClient.getHistory({ limit: 200 });
-      if (Array.isArray(hist?.items) && hist.items.length > 0) {
+      if (Array.isArray(hist?.items)) {
         await this.storage.setHistoryEventsCache(hist.items);
       }
     } catch (e) {

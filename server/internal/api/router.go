@@ -168,6 +168,8 @@ func (r *Router) setupRoutes() {
 	devices.Use(r.authMiddleware)
 	devices.Use(r.rateLimitMiddleware)
 	devices.HandleFunc("", r.listDevices).Methods("GET")
+	// Registered before /{id}: token rotation for the authenticated device.
+	devices.HandleFunc("/refresh-token", r.refreshDeviceToken).Methods("POST")
 	devices.HandleFunc("/{id}", r.updateDevice).Methods("PUT")
 	devices.HandleFunc("/{id}", r.revokeDevice).Methods("DELETE")
 
@@ -417,8 +419,20 @@ func (r *Router) requestLogger(next http.Handler) http.Handler {
 			errorCount++
 		}
 		metricsMu.Unlock()
-		log.Printf("%s %s %d %dms", req.Method, req.URL.Path, rec.status, duration)
+		log.Printf("%s %s %d %dms", req.Method, redactPathIDs(req.URL.Path), rec.status, duration)
 	})
+}
+
+// redactPathIDs replaces UUID-shaped path segments (device ids in
+// /devices/{id}) so request logs do not accumulate identifiers.
+func redactPathIDs(path string) string {
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		if len(part) == 36 && strings.Count(part, "-") == 4 {
+			parts[i] = ":id"
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 // statusRecorder captures the status code for request logging. It must
@@ -494,6 +508,9 @@ func (s *statusRecorder) Unwrap() http.ResponseWriter {
 func (r *Router) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		h := w.Header()
+		// API responses carry browsing history, bookmarks, and tokens;
+		// none of it may sit in a browser or proxy cache.
+		h.Set("Cache-Control", "no-store")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
@@ -597,33 +614,4 @@ func writeError(w http.ResponseWriter, message string, statusCode int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
 	json.NewEncoder(w).Encode(map[string]string{"error": message})
-}
-
-// parseFilterTime attempts to parse common frontend timestamp strings (ISO 8601, HTML5 date/datetime)
-// and returns a native time.Time object. This forces the SQLite driver to format it correctly
-// for space-separated timestamp string comparisons in the database.
-func parseFilterTime(val string) interface{} {
-	if val == "" {
-		return val
-	}
-	// JS new Date().toISOString()
-	if t, err := time.Parse(time.RFC3339Nano, val); err == nil {
-		return t
-	}
-	if t, err := time.Parse(time.RFC3339, val); err == nil {
-		return t
-	}
-	// HTML5 datetime-local
-	if t, err := time.Parse("2006-01-02T15:04:05", val); err == nil {
-		return t
-	}
-	if t, err := time.Parse("2006-01-02T15:04", val); err == nil {
-		return t
-	}
-	// HTML5 date
-	if t, err := time.Parse("2006-01-02", val); err == nil {
-		return t
-	}
-	// Fallback
-	return val
 }

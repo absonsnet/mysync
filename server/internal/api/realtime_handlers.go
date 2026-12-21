@@ -216,8 +216,8 @@ func (r *Router) handleWebSocket(w http.ResponseWriter, req *http.Request) {
 	}
 	defer conn.Close()
 
-	log.Printf("WebSocket connected: user=%s device=%s", userID, deviceID)
-	defer log.Printf("WebSocket disconnected: user=%s device=%s", userID, deviceID)
+	log.Printf("WebSocket connected")
+	defer log.Printf("WebSocket disconnected")
 
 	// Single writer goroutine: notifications, pings, pongs and the
 	// revocation close all funnel through here. Gorilla permits exactly
@@ -262,7 +262,7 @@ func (r *Router) handleWebSocket(w http.ResponseWriter, req *http.Request) {
 			case <-revalidateTicker.C:
 				if token != "" {
 					if _, err := r.authService.ValidateDeviceToken(token); err != nil {
-						log.Printf("WebSocket revalidation failed, closing: user=%s device=%s", userID, deviceID)
+						log.Printf("WebSocket revalidation failed, closing")
 						conn.Close()
 						return
 					}
@@ -343,8 +343,8 @@ func (r *Router) handleSSE(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	log.Printf("SSE connected: user=%s device=%s", userID, deviceID)
-	defer log.Printf("SSE disconnected: user=%s device=%s", userID, deviceID)
+	log.Printf("SSE connected")
+	defer log.Printf("SSE disconnected")
 
 	// Send initial connection confirmation and flush it immediately — the
 	// client (and any proxy) must see headers + first event right away,
@@ -388,7 +388,7 @@ func (r *Router) handleSSE(w http.ResponseWriter, req *http.Request) {
 		case <-revalidateTicker.C:
 			if token != "" {
 				if _, err := r.authService.ValidateDeviceToken(token); err != nil {
-					log.Printf("SSE revalidation failed, closing: user=%s device=%s", userID, deviceID)
+					log.Printf("SSE revalidation failed, closing")
 					return
 				}
 			}

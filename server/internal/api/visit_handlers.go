@@ -2,7 +2,6 @@ package api
 
 import (
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -11,7 +10,20 @@ import (
 
 const visitSessionGap = 30 * time.Minute
 
-// getHistoryVisits handles GET /history/visits — aggregates tab_history into visit sessions.
+// getHistoryVisits handles GET /history/visits — aggregates tab_history into
+// visit sessions. Backfilled 'history' events count as visits alongside
+// create/update: a browser-history import is real browsing, and excluding it
+// made imported history invisible in the visits view.
+//
+// The fetch is bounded in SQL: the newest maxVisitEventsScanned matching
+// events, merged in memory. Previously every matching row for the user was
+// loaded, so cost grew with total history size. The bound is sized far
+// above the requested visit limit (20 events per visit, at least 2000), so
+// the returned newest visits are exact; only a visit straddling the scan
+// boundary can have a truncated count/first-seen time, and it is the oldest
+// one scanned.
+const maxVisitEventsScanned = 20000
+
 func (r *Router) getHistoryVisits(w http.ResponseWriter, req *http.Request) {
 	userID := getUserID(req.Context())
 	q := req.URL.Query()
@@ -19,18 +31,34 @@ func (r *Router) getHistoryVisits(w http.ResponseWriter, req *http.Request) {
 	from := strings.TrimSpace(q.Get("from"))
 	to := strings.TrimSpace(q.Get("to"))
 	search := strings.ToLower(strings.TrimSpace(q.Get("search")))
-	limit := 200
-	if l := q.Get("limit"); l != "" {
-		if n, err := strconv.Atoi(l); err == nil && n > 0 && n <= 1000 {
-			limit = n
+	limit, ok := parseLimitParam(q, "limit", 200, 1, 1000)
+	if !ok {
+		writeError(w, "Invalid limit parameter", http.StatusBadRequest)
+		return
+	}
+	var fromTime, toTime *time.Time
+	if from != "" {
+		t, ok := parseFilterTimeStrict(from)
+		if !ok {
+			writeError(w, "Invalid from parameter", http.StatusBadRequest)
+			return
 		}
+		fromTime = &t
+	}
+	if to != "" {
+		t, ok := parseFilterTimeStrict(to)
+		if !ok {
+			writeError(w, "Invalid to parameter", http.StatusBadRequest)
+			return
+		}
+		toTime = &t
 	}
 
 	query := `
 		SELECT device_id, event_type, url, title, tab_correlation_id, occurred_at
 		FROM tab_history
 		WHERE user_id = ?
-		  AND event_type IN ('create', 'update')
+		  AND event_type IN ('create', 'update', 'history')
 		  AND url != '' AND url IS NOT NULL
 	`
 	args := []interface{}{userID}
@@ -38,15 +66,31 @@ func (r *Router) getHistoryVisits(w http.ResponseWriter, req *http.Request) {
 		query += " AND device_id = ?"
 		args = append(args, deviceID)
 	}
-	if from != "" {
+	if fromTime != nil {
 		query += " AND occurred_at >= ?"
-		args = append(args, parseFilterTime(from))
+		args = append(args, *fromTime)
 	}
-	if to != "" {
+	if toTime != nil {
 		query += " AND occurred_at <= ?"
-		args = append(args, parseFilterTime(to))
+		args = append(args, *toTime)
 	}
-	query += " ORDER BY occurred_at ASC"
+	if search != "" {
+		// Push search into SQL so the scan bound counts matching events;
+		// escaped so %/_ in the query match literally. The in-memory merge
+		// re-applies the exact title/url match on merged visits.
+		query += ` AND (url LIKE ? ESCAPE '\' OR title LIKE ? ESCAPE '\')`
+		pat := "%" + escapeLike(search) + "%"
+		args = append(args, pat, pat)
+	}
+	fetchLimit := limit * 20
+	if fetchLimit < 2000 {
+		fetchLimit = 2000
+	}
+	if fetchLimit > maxVisitEventsScanned {
+		fetchLimit = maxVisitEventsScanned
+	}
+	query += " ORDER BY occurred_at DESC, id DESC LIMIT ?"
+	args = append(args, fetchLimit)
 
 	rows, err := r.db.Query(query, args...)
 	if err != nil {
@@ -70,8 +114,15 @@ func (r *Router) getHistoryVisits(w http.ResponseWriter, req *http.Request) {
 		writeError(w, "Database error", http.StatusInternalServerError)
 		return
 	}
+	// Fetched newest-first for the bound; merging needs chronological order.
+	for i, j := 0, len(events)-1; i < j; i, j = i+1, j-1 {
+		events[i], events[j] = events[j], events[i]
+	}
 
 	visits := mergeEventsIntoVisits(events, visitSessionGap, search, limit)
+	if visits == nil {
+		visits = []models.HistoryVisit{}
+	}
 	writeJSON(w, models.VisitsResponse{Visits: visits, NextCursor: ""})
 }
 

@@ -1,5 +1,8 @@
 // API Client - Shared between extension components and server communication
+/* global MySyncPolicy */
 (function (globalScope) {
+  const policy = globalScope.MySyncPolicy || {};
+  const sanitizeFaviconUrl = policy.sanitizeFaviconUrl || (() => '');
   class APIClient {
   constructor() {
     this.serverUrl = null;
@@ -23,12 +26,28 @@
   }
 
   setServerUrl(url) {
-    // Ensure URL doesn't end with slash
-    this.serverUrl = url.replace(/\/$/, '');
+    // Ensure URL doesn't end with slash; empty/null clears it.
+    this.serverUrl = url ? String(url).trim().replace(/\/+$/, '') : null;
   }
 
   setDeviceToken(token) {
-    this.deviceToken = token;
+    this.deviceToken = token || null;
+  }
+
+  /**
+   * Set server URL and token together, from the same stored config, so the
+   * client can never hold a token paired with a different server's URL.
+   */
+  configure(serverUrl, deviceToken) {
+    this.setServerUrl(serverUrl || null);
+    this.setDeviceToken(deviceToken || null);
+  }
+
+  /** A fresh client with no token, for pairing/auth requests. */
+  static tokenless(serverUrl) {
+    const client = new APIClient();
+    client.setServerUrl(serverUrl || null);
+    return client;
   }
 
   // Authentication endpoints
@@ -95,6 +114,15 @@
 
   async revokeDevice(deviceId) {
     return await this.authenticatedRequest('DELETE', `/devices/${deviceId}`);
+  }
+
+  /**
+   * Rotate this device's token. Returns {device_token, device_id,
+   * expires_at}; the old token is revoked server-side on rotation, so
+   * callers must only replace the stored token after this succeeds.
+   */
+  async refreshDeviceToken() {
+    return await this.authenticatedRequest('POST', '/devices/refresh-token', {});
   }
 
   // Tab sync endpoints
@@ -233,7 +261,21 @@
    * @param {Array<{id:string,title:string,position:number,url?:string,parentId?:string}>} body.nodes
    */
   async putBookmarks(body) {
-    return await this.authenticatedRequest('PUT', '/bookmarks', body, {}, 60000);
+    const payload = { ...(body || {}) };
+    const nodes = Array.isArray(payload.nodes) ? payload.nodes : [];
+    // An intentionally empty tree still carries the four root anchors, so
+    // "empty" means no non-root nodes. Only then may allow_empty be sent;
+    // the server rejects an empty upload without it, which protects against
+    // an accidental blank payload wiping the account's bookmarks.
+    const hasContent = nodes.some(
+      (n) => n && !(typeof n.id === 'string' && n.id.startsWith('mysync-root-'))
+    );
+    if (!hasContent) {
+      payload.allow_empty = true;
+    } else {
+      delete payload.allow_empty;
+    }
+    return await this.authenticatedRequest('PUT', '/bookmarks', payload, {}, 60000);
   }
 
   // Quota
@@ -429,7 +471,7 @@
       tab_id: tab.tabId ?? tab.tab_id ?? 0,
       url: tab.url,
       title: tab.title || '',
-      favicon_url: tab.faviconUrl || tab.favicon_url || '',
+      favicon_url: sanitizeFaviconUrl(tab.faviconUrl || tab.favicon_url || ''),
       window_id: tab.windowId ?? tab.window_id ?? 0,
       pinned: !!tab.pinned,
       discarded: !!tab.discarded,
@@ -445,6 +487,12 @@
     if (typeof baseVersion === 'number' && baseVersion > 0) {
       payload.base_version = baseVersion;
     }
+    // Only an explicitly intentional empty upload may carry allow_empty;
+    // an accidental empty snapshot stays rejectable by the server.
+    if (tabs.length === 0 &&
+        (snapshotData?.allowEmpty === true || snapshotData?.allow_empty === true)) {
+      payload.allow_empty = true;
+    }
     return payload;
   }
 
@@ -457,7 +505,7 @@
         event_type: event.eventType || event.event_type,
         url: event.url,
         title: event.title || '',
-        favicon_url: event.faviconUrl || event.favicon_url || '',
+        favicon_url: sanitizeFaviconUrl(event.faviconUrl || event.favicon_url || ''),
         window_id: event.windowId ?? event.window_id ?? 0,
         tab_correlation_id: event.tabCorrelationId || event.tab_correlation_id || '',
         occurred_at: event.occurredAt || event.occurred_at || new Date().toISOString(),

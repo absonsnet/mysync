@@ -15,7 +15,7 @@ import (
 // We return the canonical address (trimmed, lower-cased) when valid.
 func validateEmail(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if raw == "" || len(raw) > maxEmailLength {
 		return "", false
 	}
 	addr, err := mail.ParseAddress(raw)
@@ -46,12 +46,12 @@ func (r *Router) createMagicLink(w http.ResponseWriter, req *http.Request) {
 
 	// Dev mode shortcut: return a device token directly
 	if r.config.DevMode {
-		browser := req.Header.Get("X-Browser")
+		browser := sanitizeBrowser(req.Header.Get("X-Browser"))
 		if browser == "" {
 			browser = "unknown"
 		}
 
-		deviceName := request.DeviceName
+		deviceName := sanitizeDeviceName(request.DeviceName)
 		if deviceName == "" {
 			deviceName = "Dev Device"
 		}
@@ -100,7 +100,8 @@ func (r *Router) createMagicLink(w http.ResponseWriter, req *http.Request) {
 	link := r.buildMagicLinkURL(req, token)
 
 	if err := r.mailer.SendMagicLink(email, link, token); err != nil {
-		log.Printf("Failed to send magic link email to %s: %v", email, err)
+		// No recipient address in logs.
+		log.Printf("Failed to send magic link email: %v", err)
 		writeError(w, "Failed to send magic link email", http.StatusBadGateway)
 		return
 	}
@@ -148,12 +149,12 @@ func (r *Router) activateDevice(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// Extract device info from request headers
-	browser := req.Header.Get("X-Browser")
+	browser := sanitizeBrowser(req.Header.Get("X-Browser"))
 	if browser == "" {
 		browser = "unknown"
 	}
 
-	deviceName := req.Header.Get("X-Device-Name")
+	deviceName := sanitizeDeviceName(req.Header.Get("X-Device-Name"))
 	if deviceName == "" {
 		deviceName = "Unnamed Device"
 	}
@@ -244,14 +245,14 @@ func (r *Router) activateInvite(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	browser := req.Header.Get("X-Browser")
+	browser := sanitizeBrowser(req.Header.Get("X-Browser"))
 	if browser == "" {
 		browser = "unknown"
 	}
 
-	deviceName := strings.TrimSpace(payload.DeviceName)
+	deviceName := sanitizeDeviceName(payload.DeviceName)
 	if deviceName == "" {
-		deviceName = req.Header.Get("X-Device-Name")
+		deviceName = sanitizeDeviceName(req.Header.Get("X-Device-Name"))
 	}
 	if deviceName == "" {
 		deviceName = "Unnamed Device"
@@ -284,14 +285,14 @@ func (r *Router) registerDevice(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	browser := req.Header.Get("X-Browser")
+	browser := sanitizeBrowser(req.Header.Get("X-Browser"))
 	if browser == "" {
 		browser = "unknown"
 	}
 
-	deviceName := strings.TrimSpace(payload.DeviceName)
+	deviceName := sanitizeDeviceName(payload.DeviceName)
 	if deviceName == "" {
-		deviceName = req.Header.Get("X-Device-Name")
+		deviceName = sanitizeDeviceName(req.Header.Get("X-Device-Name"))
 	}
 	if deviceName == "" {
 		deviceName = "Unnamed Device"

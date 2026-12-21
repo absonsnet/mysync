@@ -2,6 +2,7 @@
 // order as manifest.firefox.json (global IIFE scripts, no imports).
 importScripts(
   '../../shared/logger.js',
+  '../../shared/policy.js',
   '../../shared/api-client.js',
   '../../shared/storage.js',
   './sync-manager.js',

@@ -182,6 +182,12 @@
    * Cap on the merge-base snapshot we keep in extension storage. Beyond this a
    * tree is large enough that persisting a second copy is the bigger problem;
    * the merge falls back to its no-base union behaviour, which never deletes.
+   *
+   * KNOWN LIMIT: for trees over 20,000 nodes there is no merge base, so a
+   * conflict merge cannot distinguish "deleted on the other device" from
+   * "created here" and keeps both — deletions can resurrect after a
+   * conflict. That is the safe direction (nothing is lost), but very large
+   * trees should expect deleted bookmarks to occasionally reappear.
    */
   const SNAPSHOT_MAX_NODES = 20000;
 
@@ -216,6 +222,20 @@
       this._pushInFlight = null;
       this._listenersAttached = false;
       /**
+       * Promise-chain lock serializing push/pull/apply/restore/resolve.
+       * Without it a pull-apply could interleave with a push built from the
+       * pre-apply tree, and the two would fight over the id maps.
+       */
+      this._syncChain = Promise.resolve();
+      this._applyingTimer = null;
+      /**
+       * A bookmark event arrived while _applying was set. It may be our own
+       * apply echo or a genuine user edit in that window; after the guard
+       * expires the local tree is compared with the merge base to tell which
+       * (see _checkDirtyAfterApply), so user edits are not eaten.
+       */
+      this._editDuringApply = false;
+      /**
        * True while applyFromServer() is mutating the local tree. Our own
        * create/move/update/remove calls fire the same onCreated/onRemoved/
        * onChanged/onMoved listeners we use to detect *user* edits, so without
@@ -228,6 +248,30 @@
        * the upload lands, so an edit made *during* a push is not marked synced.
        */
       this._dirtyToken = 0;
+    }
+
+    _withSyncLock(fn) {
+      const run = () => fn();
+      const result = this._syncChain.then(run, run);
+      this._syncChain = result.then(
+        () => {},
+        () => {}
+      );
+      return result;
+    }
+
+    /** Stop pending debounce/apply-guard timers (reset paths). */
+    stopTimers() {
+      if (this._debounce) {
+        clearTimeout(this._debounce);
+        this._debounce = null;
+      }
+      if (this._applyingTimer) {
+        clearTimeout(this._applyingTimer);
+        this._applyingTimer = null;
+      }
+      this._applying = false;
+      this._editDuringApply = false;
     }
 
     hasBookmarksAPI() {
@@ -267,7 +311,7 @@
       try {
         await this.ext.alarms.clear('bookmarkSync');
         const c = await this.storage.getConfig();
-        if (c.bookmarkSyncEnabled === false) {
+        if (c.bookmarkSyncEnabled === false || !c.serverUrl || !c.deviceToken) {
           return;
         }
         // 15 minutes between polls meant a bookmark added on one device could sit
@@ -302,8 +346,12 @@
     async onNativeRemoved(nativeId) {
       // Removals we performed ourselves are already reflected in the in-memory
       // maps applyFromServer is holding; writing storage here would race with
-      // its final setBookmarkIdMaps() and resurrect stale entries.
+      // its final setBookmarkIdMaps() and resurrect stale entries. But a user
+      // removal in the same window must not be eaten either: flag it, and the
+      // post-apply dirty check reconciles maps and marks dirty if the tree
+      // really diverged from the merge base.
       if (this._applying) {
+        this._editDuringApply = true;
         return;
       }
       const s = String(nativeId);
@@ -318,6 +366,10 @@
 
     scheduleDebounce() {
       if (this._applying) {
+        // Possibly our own apply echo, possibly a user edit landing during
+        // the apply. Flag it; _checkDirtyAfterApply decides by comparing
+        // the tree with the merge base once the guard expires.
+        this._editDuringApply = true;
         return;
       }
       if (this._debounce) {
@@ -342,10 +394,18 @@
     }
 
     async runSync() {
-      if (!this.hasBookmarksAPI() || !this.api.isConfigured()) {
+      return this._withSyncLock(() => this._runSyncLocked());
+    }
+
+    async _runSyncLocked() {
+      if (!this.hasBookmarksAPI()) {
         return;
       }
       const c = await this.storage.getConfig();
+      if (!c.serverUrl || !c.deviceToken) {
+        return;
+      }
+      this.api.configure(c.serverUrl, c.deviceToken);
       if (c.bookmarkSyncEnabled === false) {
         return;
       }
@@ -355,14 +415,14 @@
         // is "dirty", otherwise its bookmarks only reach the server on the next
         // edit.
         if (st.localDirty || st.lastSyncedAt == null) {
-          await this.push();
+          await this._pushLocked();
         }
       }
       if (c.bookmarkSyncDirection === 'download_only' || c.bookmarkSyncDirection === 'bidirectional') {
         // Previously a device with unpushed edits skipped the pull entirely, so
         // its lastServerVersion stayed stale and the *next* push was rejected as
         // a conflict. pull() now merges in that case instead of skipping.
-        await this.pull();
+        await this._pullLocked();
       }
     }
 
@@ -466,9 +526,18 @@
      * @param {{force?: boolean}} [opts]
      */
     async push(opts) {
-      if (!this.hasBookmarksAPI() || !this.api.isConfigured()) {
+      return this._withSyncLock(() => this._pushLocked(opts));
+    }
+
+    async _pushLocked(opts) {
+      if (!this.hasBookmarksAPI()) {
         return;
       }
+      const config = await this.storage.getConfig();
+      if (!config.serverUrl || !config.deviceToken) {
+        return;
+      }
+      this.api.configure(config.serverUrl, config.deviceToken);
       const st = await this.storage.getBookmarkSyncState();
       // Uploading an unchanged tree used to be harmless-looking but was the main
       // source of phantom conflicts: every PUT bumped the server version, so a
@@ -578,7 +647,7 @@
         // profile so both sides really do end up identical. This runs before the
         // state write below because applyFromServer() writes sync state of its
         // own and would otherwise clear the mid-flight dirty flag.
-        await this.applyFromServer(v, stored, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
+        await this._applyGuarded(v, stored, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
       }
       await this.storage.setBookmarkSyncState({
         lastServerVersion: v,
@@ -603,7 +672,7 @@
       const act = cfg.bookmarkConflictAction || 'auto_merge';
       const del = (await this._deletePolicy()) === 'match_server';
       if (act === 'use_server' || (act === 'auto_prefer' && cfg.bookmarkAutoResolution === 'server_wins')) {
-        await this.applyFromServer(
+        await this._applyGuarded(
           conflict.server_version,
           conflict.nodes || [],
           { deleteOrphans: del }
@@ -701,7 +770,7 @@
         }
       }
       const v = parseVersion(res);
-      await this.applyFromServer(v, stored, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
+      await this._applyGuarded(v, stored, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
       await this.storage.setBookmarkSyncState({
         lastServerVersion: v,
         lastServerNodes: snapshotNodes(stored),
@@ -721,9 +790,18 @@
     }
 
     async pull() {
-      if (!this.hasBookmarksAPI() || !this.api.isConfigured()) {
+      return this._withSyncLock(() => this._pullLocked());
+    }
+
+    async _pullLocked() {
+      if (!this.hasBookmarksAPI()) {
         return;
       }
+      const config = await this.storage.getConfig();
+      if (!config.serverUrl || !config.deviceToken) {
+        return;
+      }
+      this.api.configure(config.serverUrl, config.deviceToken);
       const raw = await this.api.getBookmarks();
       const version = raw.version != null ? raw.version : 0;
       const nodes = Array.isArray(raw.nodes) ? raw.nodes : [];
@@ -740,14 +818,20 @@
         await this._mergeAndPush(version, nodes);
         return;
       }
-      await this.applyFromServer(version, nodes, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
+      await this._applyGuarded(version, nodes, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
     }
 
     /**
      * Apply server list (UUID parent ids) to the local profile.
      */
     async applyFromServer(version, nodes, opts) {
+      return this._withSyncLock(() => this._applyGuarded(version, nodes, opts));
+    }
+
+    /** Apply with the echo guard; caller must already hold the sync lock. */
+    async _applyGuarded(version, nodes, opts) {
       this._applying = true;
+      this._editDuringApply = false;
       try {
         return await this._applyFromServer(version, nodes, opts);
       } finally {
@@ -756,10 +840,69 @@
           this._debounce = null;
         }
         // Bookmark events are delivered a tick or two after the API call
-        // resolves, so hold the guard briefly past the last write.
-        setTimeout(() => {
+        // resolves, so hold the guard briefly past the last write. Events in
+        // this window set _editDuringApply; when the guard expires, check
+        // whether the tree actually diverged (a user edit) or the events
+        // were only our own echo.
+        if (this._applyingTimer) {
+          clearTimeout(this._applyingTimer);
+        }
+        this._applyingTimer = setTimeout(() => {
+          this._applyingTimer = null;
           this._applying = false;
+          void this._checkDirtyAfterApply().catch((e) =>
+            logger.warn('Bookmark post-apply dirty check', e)
+          );
         }, 3000);
+      }
+    }
+
+    /**
+     * After an apply, decide whether events seen under the guard were a
+     * genuine user edit. The local tree is rebuilt and compared with the
+     * merge base (the server tree just applied): identical means echo only;
+     * any difference is queued as dirty so the edit syncs instead of being
+     * swallowed. Positions of collapsed foreign-root items are ignored —
+     * they physically sit in Other Bookmarks, so their local index cannot
+     * match their semantic-root position.
+     */
+    async _checkDirtyAfterApply() {
+      if (!this._editDuringApply) {
+        return;
+      }
+      this._editDuringApply = false;
+      const st = await this.storage.getBookmarkSyncState();
+      const base = Array.isArray(st.lastServerNodes) ? st.lastServerNodes : null;
+      if (!base) {
+        await this.markDirtyAndSync();
+        return;
+      }
+      const built = await this.buildNodesForServer();
+      const maps = built.maps || {};
+      const slotOverride = maps.slotOverride || {};
+      const localById = indexById(built.nodes.filter((n) => !isRootUUID(n.id)));
+      const baseById = indexById(base.filter((n) => !isRootUUID(n.id)));
+      let diverged = localById.size !== baseById.size;
+      if (!diverged) {
+        for (const [id, local] of localById) {
+          const remote = baseById.get(id);
+          if (!remote) {
+            diverged = true;
+            break;
+          }
+          const ignorePosition = !!slotOverride[id];
+          if ((local.parentId || null) !== (remote.parentId || null) ||
+              (local.title || '') !== (remote.title || '') ||
+              (local.url || null) !== (remote.url || null) ||
+              (!ignorePosition && (local.position || 0) !== (remote.position || 0))) {
+            diverged = true;
+            break;
+          }
+        }
+      }
+      if (diverged) {
+        logger.info('Bookmark edit during apply detected; marking dirty');
+        await this.markDirtyAndSync();
       }
     }
 
@@ -849,12 +992,17 @@
      */
     _normalizeLegacyRoots(nodes) {
       const remap = new Map();
-      // Pass 1: find legacy root folders at ANY depth (not just top-level).
-      // A previous merge glitch could nest a "Mobile bookmarks" folder under
-      // another folder; those children should be hoisted to the real root and
-      // the duplicate folder dropped.
+      // Root-level only: a legacy placeholder root sits at the top of the
+      // tree (no parent, or parented to a real root slot). A folder with a
+      // root-like title nested inside a user folder is the user's own folder
+      // and must never be hoisted/dropped by title alone.
       for (const n of nodes) {
         if (!n || !n.id || isRootUUID(n.id)) {
+          continue;
+        }
+        const rootLevel =
+          n.parentId == null || n.parentId === '' || isRootUUID(n.parentId);
+        if (!rootLevel) {
           continue;
         }
         const isFolder = !n.url;
@@ -1112,11 +1260,28 @@
               if (!isFolder) {
                 updates.url = n.url;
               }
+              const collapsedRootItem = !!slotOverride[n.id];
               if (String(cur.parentId) !== String(parentIdForCreate)) {
                 try {
                   await this.ext.bookmarks.move(local, { parentId: parentIdForCreate, index: n.position || 0 });
                 } catch (e) {
                   logger.warn('Bookmark move', e);
+                }
+              } else if (!collapsedRootItem &&
+                         typeof cur.index === 'number' &&
+                         cur.index !== (n.position || 0)) {
+                // Same parent, different slot: a reorder on another device.
+                // Previously only cross-parent moves were applied, so pure
+                // reorders never propagated. Collapsed foreign-root items
+                // are exempt: their position is within their semantic root,
+                // not within Other Bookmarks where they physically sit.
+                try {
+                  await this.ext.bookmarks.move(local, {
+                    parentId: parentIdForCreate,
+                    index: n.position || 0
+                  });
+                } catch (e) {
+                  logger.warn('Bookmark reorder', e);
                 }
               }
               try {
@@ -1257,6 +1422,10 @@
 
     /** Recreate everything still inside the undo window, into "Other bookmarks". */
     async restoreTrash() {
+      return this._withSyncLock(() => this._restoreTrashLocked());
+    }
+
+    async _restoreTrashLocked() {
       const trash = await this.storage.get('bookmarkTrash', []);
       const cutoff = Date.now() - TRASH_TTL_MS;
       const batches = (Array.isArray(trash) ? trash : []).filter((e) => e && e.deletedAt > cutoff);
@@ -1275,6 +1444,7 @@
 
       let restored = 0;
       this._applying = true;
+      this._editDuringApply = false;
       try {
         const folder = await this.ext.bookmarks.create({
           parentId,
@@ -1295,11 +1465,31 @@
           }
         }
       } finally {
-        setTimeout(() => {
+        if (this._applyingTimer) {
+          clearTimeout(this._applyingTimer);
+        }
+        this._applyingTimer = setTimeout(() => {
+          this._applyingTimer = null;
           this._applying = false;
+          void this._checkDirtyAfterApply().catch((e) =>
+            logger.warn('Bookmark post-restore dirty check', e)
+          );
         }, 3000);
       }
       await this.storage.set('bookmarkTrash', []);
+      if (restored > 0) {
+        // Restored bookmarks are a local change like any other: mark dirty
+        // immediately (the _applying guard suppresses the listener path) and
+        // queue a push so they reach the server instead of sitting local
+        // until the next unrelated edit. The push queues behind this lock.
+        this._dirtyToken++;
+        await this.storage.setBookmarkSyncState({ localDirty: true });
+        const config = await this.storage.getConfig();
+        if (config.bookmarkSyncEnabled !== false &&
+            config.bookmarkSyncDirection !== 'download_only') {
+          void this.push().catch((e) => logger.warn('Bookmark push after trash restore', e));
+        }
+      }
       return { ok: true, restored };
     }
 
@@ -1317,11 +1507,20 @@
     async _create(n, parentId, index, uuidToNative, nativeToUUID) {
       const isFolder = !n.url || n.url === '';
 
-      // De-duplicate: if a folder with the same title already exists under
-      // the same parent, reuse it instead of creating yet another copy.
-      // This is the main fix for the nested "Mobile bookmarks" /
-      // "Other bookmarks" proliferation bug.
-      if (isFolder) {
+      // De-duplicate legacy root placeholders only: if a folder titled like
+      // a root ("Mobile bookmarks", "Other bookmarks", …) already exists
+      // under the same parent, reuse it instead of nesting another copy —
+      // the proliferation bug this was written for. Ordinary folders are
+      // NOT title-matched: two distinct user folders can legitimately share
+      // a title under one parent, and reusing by title would conflate them
+      // (children merged into one folder). _adoptByContent already re-links
+      // genuinely identical folders by path before anything is created.
+      // KNOWN LIMIT: a user folder actually named like a root, sitting
+      // unmapped under the same parent as an incoming root placeholder, can
+      // still be claimed as that placeholder.
+      const isLegacyRootTitle =
+        !!ROOT_SLOT_BY_TITLE[String(n.title || '').trim().toLowerCase()];
+      if (isFolder && isLegacyRootTitle) {
         try {
           const siblings = await this.ext.bookmarks.getChildren(parentId);
           const existing = siblings.find(
@@ -1363,6 +1562,14 @@
     }
 
     async resolveConflict(choice) {
+      return this._withSyncLock(() => this._resolveConflictLocked(choice));
+    }
+
+    async _resolveConflictLocked(choice) {
+      const config = await this.storage.getConfig();
+      if (config.serverUrl && config.deviceToken) {
+        this.api.configure(config.serverUrl, config.deviceToken);
+      }
       const st = await this.storage.getBookmarkSyncState();
       const p = st.pendingConflict;
       if (!p) {
@@ -1371,7 +1578,7 @@
       if (choice === 'use_server' || choice === 'server') {
         const nodes = p.nodes || [];
         const sv = p.serverVersion != null ? p.serverVersion : p.server_version;
-        await this.applyFromServer(sv, nodes, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
+        await this._applyGuarded(sv, nodes, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
         await this.storage.setBookmarkSyncState({
           pendingConflict: null,
           lastError: null,

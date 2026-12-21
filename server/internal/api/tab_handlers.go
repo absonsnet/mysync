@@ -19,13 +19,19 @@ import (
 
 // uploadSnapshot handles POST /tabs/snapshot
 //
-// Snapshots overwrite the device's entire tab set, so we treat them as
-// write-heavy and expose an optional optimistic-concurrency check via the
-// `base_version` request field.  Clients that include it are telling the
-// server "I last saw user_versions at N — only apply if that's still true".
-// On mismatch we return 409 Conflict plus the current version so the client
-// can pull before retrying, which avoids clobbering newer state from another
-// device.
+// Snapshots overwrite the device's entire tab set, so they carry the
+// destructive-write floors: an empty tab list is rejected unless the client
+// confirms an intentional clear with allow_empty:true (the v1.2.0 client
+// only uploads non-empty snapshots, so this cannot break it), the tab count
+// is capped, and non-http(s) tabs are skipped rather than stored.
+//
+// Optimistic concurrency via `base_version`: when the field is present —
+// including an explicit 0, meaning "I last saw an empty server" — it must
+// match the user's current version or the upload is a 409. Omitting the
+// field stays accepted for v1.2.0 compatibility (its popup/options
+// direct-sync paths never send it, and background sync omits it at
+// last-seen 0); a snapshot only replaces the uploading device's own tabs,
+// so the legacy omission cannot clobber another device.
 func (r *Router) uploadSnapshot(w http.ResponseWriter, req *http.Request) {
 	userID := getUserID(req.Context())
 	deviceID := getDeviceID(req.Context())
@@ -33,6 +39,33 @@ func (r *Router) uploadSnapshot(w http.ResponseWriter, req *http.Request) {
 	var request models.SnapshotRequest
 	if err := json.NewDecoder(req.Body).Decode(&request); err != nil {
 		writeError(w, "Invalid JSON payload", http.StatusBadRequest)
+		return
+	}
+	if len(request.Tabs) > maxTabsPerSnapshot {
+		writeTooLarge(w, "Too many tabs in snapshot")
+		return
+	}
+	// Filter before touching stored state: if every tab is unstoreable the
+	// result would be an empty set, which needs the same explicit
+	// allow_empty confirmation as a literally empty list.
+	tabs := make([]models.TabInfo, 0, len(request.Tabs))
+	skippedTabs := 0
+	for _, tab := range request.Tabs {
+		if !isSyncableURL(tab.URL) {
+			skippedTabs++
+			continue
+		}
+		tab.URL = strings.TrimSpace(tab.URL)
+		tab.Title = truncateRunes(tab.Title, maxTitleRunes)
+		tab.FaviconURL = sanitizeFaviconURL(tab.FaviconURL)
+		if tab.LastActiveAt.IsZero() {
+			tab.LastActiveAt = time.Now()
+		}
+		tab.LastActiveAt = tab.LastActiveAt.UTC()
+		tabs = append(tabs, tab)
+	}
+	if len(tabs) == 0 && !request.AllowEmpty {
+		writeError(w, "Empty snapshot rejected; send allow_empty:true to clear this device's tabs", http.StatusBadRequest)
 		return
 	}
 
@@ -45,21 +78,21 @@ func (r *Router) uploadSnapshot(w http.ResponseWriter, req *http.Request) {
 	}
 	defer tx.Rollback()
 
-	// Optimistic-concurrency gate: only enforce when the client opts in by
-	// sending base_version > 0. base_version=0 means "don't care" which
-	// preserves legacy client behaviour.
-	if request.BaseVersion > 0 {
+	// Optimistic-concurrency gate: enforce whenever base_version is
+	// present, including explicit 0. Only an omitted field (legacy v1.2.0
+	// paths, see above) skips the check.
+	if request.BaseVersion != nil {
 		currentVersion, err := r.getCurrentVersion(tx, userID)
 		if err != nil {
 			log.Printf("Failed to read current version: %v", err)
 			writeError(w, "Database error", http.StatusInternalServerError)
 			return
 		}
-		if currentVersion != request.BaseVersion {
+		if currentVersion != *request.BaseVersion {
 			writeJSONStatus(w, http.StatusConflict, models.SnapshotConflictResponse{
 				Error:         "version_conflict",
 				ServerVersion: currentVersion,
-				BaseVersion:   request.BaseVersion,
+				BaseVersion:   *request.BaseVersion,
 				Hint:          "pull /tabs/current then retry the snapshot",
 			})
 			return
@@ -85,13 +118,9 @@ func (r *Router) uploadSnapshot(w http.ResponseWriter, req *http.Request) {
 	// distinct tab_id_hash values in one snapshot.
 	snapshotHashCount := make(map[string]int)
 
-	// Insert new current tabs
-	for i := range request.Tabs {
-		tab := request.Tabs[i] // local copy per iteration
-		// Skip restricted URLs
-		if r.isRestrictedURL(tab.URL) {
-			continue
-		}
+	// Insert new current tabs (already filtered to storeable URLs above).
+	for i := range tabs {
+		tab := tabs[i] // local copy per iteration
 
 		baseHash := r.tabIDHashForSnapshot(&tab)
 		suffix := snapshotHashCount[baseHash]
@@ -124,20 +153,21 @@ func (r *Router) uploadSnapshot(w http.ResponseWriter, req *http.Request) {
 
 	}
 
-	// Check quota status
-	quotaStatus, err := r.getQuotaStatus(tx, userID)
-	if err != nil {
-		log.Printf("Failed to get quota status: %v", err)
-		writeError(w, "Database error", http.StatusInternalServerError)
-		return
-	}
-	if quotaStatus.Status == "prune" {
-		if err := r.pruneHistoryToQuota(tx, userID); err != nil {
-			log.Printf("Failed to prune history: %v", err)
-			writeError(w, "Database error", http.StatusInternalServerError)
-			return
+	// Quota accounting is best-effort: a prune/accounting failure must
+	// never fail the upload itself. The snapshot is the user's data; quota
+	// drift self-heals because prune recomputes from SUM(size_bytes).
+	quotaStatus := &models.QuotaStatus{Status: "ok"}
+	if qs, err := r.getQuotaStatus(tx, userID); err != nil {
+		log.Printf("snapshot: quota status unavailable, continuing: %v", err)
+	} else {
+		quotaStatus = qs
+		if quotaStatus.Status == "prune" {
+			if err := r.pruneHistoryToQuota(tx, userID); err != nil {
+				log.Printf("snapshot: prune failed, continuing: %v", err)
+			} else if qs, err := r.getQuotaStatus(tx, userID); err == nil {
+				quotaStatus = qs
+			}
 		}
-		quotaStatus, _ = r.getQuotaStatus(tx, userID)
 	}
 
 	if err := r.updateDeviceVersion(tx, userID, deviceID, serverVersion); err != nil {
@@ -159,6 +189,7 @@ func (r *Router) uploadSnapshot(w http.ResponseWriter, req *http.Request) {
 		Acknowledged:  true,
 		ServerVersion: serverVersion,
 		QuotaStatus:   *quotaStatus,
+		SkippedTabs:   skippedTabs,
 	}
 
 	writeJSON(w, response)
@@ -179,11 +210,13 @@ const maxEventClockSkew = 5 * time.Minute
 func normalizeEventTime(event *models.TabEvent, now time.Time) {
 	if event.OccurredAt.IsZero() {
 		event.OccurredAt = now
-		return
 	}
 	if event.OccurredAt.After(now.Add(maxEventClockSkew)) {
 		event.OccurredAt = now
 	}
+	// Store in UTC so occurred_at text ordering and the (occurred_at, id)
+	// history keyset compare instants, not local offsets.
+	event.OccurredAt = event.OccurredAt.UTC()
 }
 
 // uploadEvents handles POST /tabs/events
@@ -197,12 +230,12 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if n := len(request.Events); n > 0 {
-		log.Printf("POST /tabs/events body user=%s device=%s events_in=%d", userID, deviceID, n)
-		for i := range request.Events {
-			logEventPreview(i, &request.Events[i])
-		}
+	if len(request.Events) > maxEventsPerRequest {
+		writeTooLarge(w, "Too many events in request")
+		return
 	}
+	// No per-event logging: URLs and user/device ids are browsing history
+	// and do not belong in server logs. Counts only, below.
 
 	// Start transaction
 	tx, err := r.db.Begin()
@@ -232,12 +265,37 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 		})
 	}
 	now := time.Now()
+	// Lazily counted tabs_current rows for this device, for the per-device
+	// bound on event-created rows (snapshots are bounded by their own cap).
+	currentTabCount := -1
 
 	for idx := range request.Events {
 		event := request.Events[idx]
-		// Skip restricted URLs (deliberate skip, not a failure)
-		if r.isRestrictedURL(event.URL) {
+		event.URL = strings.TrimSpace(event.URL)
+		event.Title = truncateRunes(event.Title, maxTitleRunes)
+		event.FaviconURL = sanitizeFaviconURL(event.FaviconURL)
+		event.UpdateTriggers = truncateRunes(event.UpdateTriggers, maxTriggersRunes)
+		if len(event.TabCorrelationID) > maxCorrelationIDLen {
+			fail(idx, &event, "tab_correlation_id too long", false)
 			continue
+		}
+		// Only http(s) URLs are stored. A non-http(s) create/update/history
+		// event is a non-retryable per-event failure (reported in
+		// failed_events, batch still applies) rather than a silent skip or
+		// a whole-batch rejection: the client drops it from its queue and
+		// everything else syncs. A close for such a tab still deletes the
+		// current row; it just records no history entry.
+		suppressHistory := false
+		switch event.EventType {
+		case "create", "update", "focus", "history":
+			if !isSyncableURL(event.URL) {
+				fail(idx, &event, "unsupported or over-long url", false)
+				continue
+			}
+		case "close":
+			if event.URL != "" && !isSyncableURL(event.URL) {
+				suppressHistory = true
+			}
 		}
 		normalizeEventTime(&event, now)
 		eventTime := event.OccurredAt
@@ -295,6 +353,21 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 				continue
 			}
 
+			if existing == nil {
+				if currentTabCount < 0 {
+					var n int
+					if err := tx.QueryRow(`SELECT COUNT(*) FROM tabs_current WHERE user_id = ? AND device_id = ?`,
+						userID, deviceID).Scan(&n); err != nil {
+						fail(idx, &event, "database error counting current tabs", true)
+						continue
+					}
+					currentTabCount = n
+				}
+				if currentTabCount >= maxCurrentTabsPerDev {
+					fail(idx, &event, "too many current tabs for device", false)
+					continue
+				}
+			}
 			version, err := r.processTabCreateUpdate(tx, userID, deviceID, tabIDHash, &event)
 			if err != nil {
 				log.Printf("Failed to process tab event: %v", err)
@@ -306,6 +379,9 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 			}
 			if version > deviceVersion {
 				deviceVersion = version
+			}
+			if existing == nil && currentTabCount >= 0 {
+				currentTabCount++
 			}
 			if skipTabHistory {
 				continue
@@ -350,6 +426,14 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 		default:
 			log.Printf("unknown event_type %q, skipping event", event.EventType)
 			fail(idx, &event, "unknown event_type", false)
+			continue
+		}
+
+		if event.EventType == "close" && currentTabCount > 0 {
+			currentTabCount--
+		}
+		if suppressHistory {
+			appliedCount++
 			continue
 		}
 
@@ -399,26 +483,20 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 		appliedCount++
 	}
 
-	log.Printf("POST /tabs/events user=%s device=%s events_in=%d applied=%d conflicts=%d failed=%d",
-		userID, deviceID, len(request.Events), appliedCount, conflictsCreated, len(failed))
+	log.Printf("POST /tabs/events events_in=%d applied=%d conflicts=%d failed=%d",
+		len(request.Events), appliedCount, conflictsCreated, len(failed))
 
-	// Update user quota usage
+	// Quota accounting is best-effort and must never 500 the upload: the
+	// events are the user's data, and accounting drift self-heals because
+	// prune recomputes quota_used_bytes from SUM(size_bytes).
 	if err := r.updateQuotaUsage(tx, userID, totalSizeBytes); err != nil {
-		log.Printf("Failed to update quota usage: %v", err)
-		writeError(w, "Database error", http.StatusInternalServerError)
-		return
+		log.Printf("events: quota usage update failed, continuing: %v", err)
 	}
-	quotaStatus, err := r.getQuotaStatus(tx, userID)
-	if err != nil {
-		log.Printf("Failed to get quota status: %v", err)
-		writeError(w, "Database error", http.StatusInternalServerError)
-		return
-	}
-	if quotaStatus.Status == "prune" {
+	if quotaStatus, err := r.getQuotaStatus(tx, userID); err != nil {
+		log.Printf("events: quota status unavailable, continuing: %v", err)
+	} else if quotaStatus.Status == "prune" {
 		if err := r.pruneHistoryToQuota(tx, userID); err != nil {
-			log.Printf("Failed to prune history: %v", err)
-			writeError(w, "Database error", http.StatusInternalServerError)
-			return
+			log.Printf("events: prune failed, continuing: %v", err)
 		}
 	}
 
@@ -457,12 +535,17 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 func (r *Router) getCurrentTabs(w http.ResponseWriter, req *http.Request) {
 	userID := getUserID(req.Context())
 
-	// Parse since parameter
+	// Parse since parameter. Invalid values are a client bug; answer 400
+	// instead of silently treating them as a full pull. v1.2.0 sends
+	// since only as a positive integer, or omits it.
 	sinceVersion := int64(0)
 	if since := req.URL.Query().Get("since"); since != "" {
-		if v, err := strconv.ParseInt(since, 10, 64); err == nil {
-			sinceVersion = v
+		v, err := strconv.ParseInt(since, 10, 64)
+		if err != nil || v < 0 {
+			writeError(w, "Invalid since parameter", http.StatusBadRequest)
+			return
 		}
+		sinceVersion = v
 	}
 
 	devices, err := r.getCurrentTabsForUser(userID, sinceVersion)
@@ -472,42 +555,25 @@ func (r *Router) getCurrentTabs(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// Additive server_version: the exact current user version, so a client
+	// retrying a snapshot after a 409 need not guess from device versions.
+	var serverVersion int64
+	if err := r.db.QueryRow(`SELECT COALESCE((SELECT version FROM user_versions WHERE user_id = ?), 0)`,
+		userID).Scan(&serverVersion); err != nil {
+		log.Printf("Failed to read server version: %v", err)
+		writeError(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+
 	response := &models.TabsCurrentResponse{
-		Devices: devices,
+		Devices:       devices,
+		ServerVersion: serverVersion,
 	}
 
 	writeJSON(w, response)
 }
 
 // Helper functions
-
-func (r *Router) isRestrictedURL(url string) bool {
-	restrictedSchemes := []string{"file://", "chrome://", "about:", "moz-extension://", "chrome-extension://"}
-	for _, scheme := range restrictedSchemes {
-		if len(url) >= len(scheme) && url[:len(scheme)] == scheme {
-			return true
-		}
-	}
-	return false
-}
-
-// logEventPreview prints one line per incoming tab event to stdout (debug).
-func logEventPreview(i int, e *models.TabEvent) {
-	u := e.URL
-	if len(u) > 160 {
-		u = u[:160] + "…"
-	}
-	cid := e.TabCorrelationID
-	if len(cid) > 20 {
-		cid = cid[:20] + "…"
-	}
-	tid := interface{}("-")
-	if e.ClientTabID > 0 {
-		tid = e.ClientTabID
-	}
-	log.Printf("  event[%d] type=%s client_tab_id=%v tab_correlation_id=%s url=%s triggers=%q",
-		i, e.EventType, tid, cid, u, e.UpdateTriggers)
-}
 
 func (r *Router) generateTabIDHash(url string, windowID int) string {
 	data := fmt.Sprintf("%s:%d", url, windowID)
@@ -763,36 +829,55 @@ func (r *Router) getQuotaStatus(tx *sql.Tx, userID string) (*models.QuotaStatus,
 	}, nil
 }
 
+// pruneHistoryToQuota deletes the oldest tab_history rows until the user is
+// back under quota, in one batch statement, and recomputes
+// quota_used_bytes from SUM(size_bytes) rather than trusting the cached
+// counter. The cached counter drifts (legacy over-counts, failed accounting
+// updates that are deliberately non-fatal to uploads); SUM is the truth, so
+// every prune also repairs drift in either direction. Bookmarks and
+// tabs_current are not quota-counted: both are bounded by the request caps
+// (full-tree bookmark replace, per-device tab cap), so history is the only
+// unbounded-by-count store and the only one quota needs to bound.
+//
+// Callers treat an error here as non-fatal to the upload (log + continue).
 func (r *Router) pruneHistoryToQuota(tx *sql.Tx, userID string) error {
-	// Fetch current usage and limit
-	query := `SELECT quota_used_bytes, quota_limit_mb FROM users WHERE id = ?`
-	var usedBytes, limitMB int64
-	if err := tx.QueryRow(query, userID).Scan(&usedBytes, &limitMB); err != nil {
+	var limitMB int64
+	if err := tx.QueryRow(`SELECT quota_limit_mb FROM users WHERE id = ?`, userID).Scan(&limitMB); err != nil {
+		return err
+	}
+	limitBytes := limitMB * 1024 * 1024
+
+	var usedBytes int64
+	if err := tx.QueryRow(
+		`SELECT COALESCE(SUM(size_bytes), 0) FROM tab_history WHERE user_id = ?`, userID,
+	).Scan(&usedBytes); err != nil {
 		return err
 	}
 
-	limitBytes := limitMB * 1024 * 1024
-	if usedBytes <= limitBytes {
-		return nil
-	}
-
-	excess := usedBytes - limitBytes
-
-	// Delete oldest history entries until under limit
-	for excess > 0 {
-		row := tx.QueryRow(`SELECT id, size_bytes FROM tab_history WHERE user_id = ? ORDER BY occurred_at ASC LIMIT 1`, userID)
-		var id string
-		var sizeBytes int64
-		if err := row.Scan(&id, &sizeBytes); err != nil {
+	if usedBytes > limitBytes {
+		excess := usedBytes - limitBytes
+		// One statement: delete the oldest prefix whose cumulative size
+		// covers the excess. cum - size_bytes is the cumulative size
+		// before this row, so rows are deleted while the rows before them
+		// have not yet covered the excess — the minimal oldest set that
+		// brings usage to or under the limit. (occurred_at, id) ordering
+		// matches the history keyset, so ties delete deterministically.
+		if _, err := tx.Exec(`
+			DELETE FROM tab_history
+			WHERE user_id = ? AND id IN (
+				SELECT id FROM (
+					SELECT id, size_bytes,
+					       SUM(size_bytes) OVER (ORDER BY occurred_at ASC, id ASC) AS cum
+					FROM tab_history WHERE user_id = ?
+				) WHERE cum - size_bytes < ?
+			)`, userID, userID, excess); err != nil {
 			return err
 		}
-
-		if _, err := tx.Exec(`DELETE FROM tab_history WHERE id = ?`, id); err != nil {
+		if err := tx.QueryRow(
+			`SELECT COALESCE(SUM(size_bytes), 0) FROM tab_history WHERE user_id = ?`, userID,
+		).Scan(&usedBytes); err != nil {
 			return err
 		}
-
-		excess -= sizeBytes
-		usedBytes -= sizeBytes
 	}
 
 	_, err := tx.Exec(`UPDATE users SET quota_used_bytes = ? WHERE id = ?`, usedBytes, userID)

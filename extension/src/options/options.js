@@ -1,4 +1,4 @@
-/* global APIClient, detectBrowser, isValidServerUrl, StorageManager, formatQuotaSizeLabel, quotaBarPercent, bindTabFaviconImg */
+/* global APIClient, detectBrowser, isValidServerUrl, StorageManager, formatQuotaSizeLabel, quotaBarPercent, bindTabFaviconImg, MySyncPolicy */
 
 const ext = typeof browser !== 'undefined' ? browser : chrome;
 
@@ -113,7 +113,6 @@ class OptionsController {
       enableHistorySync: document.getElementById('enableHistorySync'),
       syncInterval: document.getElementById('syncInterval'),
       enableRealtime: document.getElementById('enableRealtime'),
-      enableNotifications: document.getElementById('enableNotifications'),
       manualSyncBtn: document.getElementById('manualSyncBtn'),
       syncStatusText: document.getElementById('syncStatusText'),
       syncQueuedEvents: document.getElementById('syncQueuedEvents'),
@@ -127,6 +126,7 @@ class OptionsController {
       quotaRecentEventsBody: document.getElementById('quotaRecentEventsBody'),
       refreshQuotaBtn: document.getElementById('refreshQuotaBtn'),
       clearHistoryBtn: document.getElementById('clearHistoryBtn'),
+      clearHistoryCacheBtn: document.getElementById('clearHistoryCacheBtn'),
 
       // Devices
       refreshDevicesBtn: document.getElementById('refreshDevicesBtn'),
@@ -270,7 +270,7 @@ class OptionsController {
       try {
         const config = await this.storage.getConfig();
         if (config && config.serverUrl) {
-          this.apiClient.setServerUrl(config.serverUrl);
+          this.apiClient.configure(config.serverUrl, config.deviceToken);
           const health = await this.apiClient.healthCheck();
           if (health && health.version) {
             let srvVer = health.version;
@@ -331,8 +331,7 @@ class OptionsController {
       return;
     }
 
-    this.apiClient.setServerUrl(config.serverUrl);
-    this.apiClient.setDeviceToken(config.deviceToken);
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
     const now = new Date().toISOString();
     try {
       await this.apiClient.healthCheck();
@@ -428,7 +427,9 @@ class OptionsController {
       this.elements.themeToggle.textContent = resolved;
     }
     if (persist) {
-      this.storage.updateConfig({ theme: mode });
+      void this.storage.setConfig({ theme: mode }).catch((e) =>
+        logger.warn('Failed to persist theme:', e)
+      );
     }
   }
 
@@ -540,6 +541,7 @@ class OptionsController {
     this.elements.refreshDevicesBtn?.addEventListener('click', () => this.updateDeviceList());
     this.elements.refreshQuotaBtn?.addEventListener('click', () => this.updateQuotaPanel({ force: true }));
     this.elements.clearHistoryBtn?.addEventListener('click', () => this.clearHistory());
+    this.elements.clearHistoryCacheBtn?.addEventListener('click', () => this.clearLocalHistoryCache());
 
     this.elements.exportDataBtn?.addEventListener('click', () => this.exportAllExtensionData());
     this.elements.importDataBtn?.addEventListener('click', () => this.elements.importFileInput?.click());
@@ -607,7 +609,6 @@ class OptionsController {
     this.elements.enableHistorySync?.addEventListener('change', () => this.saveSyncSettings());
     this.elements.syncInterval?.addEventListener('change', () => this.saveSyncSettings());
     this.elements.enableRealtime?.addEventListener('change', () => this.saveSyncSettings());
-    this.elements.enableNotifications?.addEventListener('change', () => this.saveSyncSettings());
 
     this.elements.notificationClose?.addEventListener('click', () => {
       if (this.notificationTimeout) {
@@ -678,7 +679,6 @@ class OptionsController {
 
     if (config.serverUrl) {
       this.elements.serverUrl.value = config.serverUrl;
-      this.apiClient.setServerUrl(config.serverUrl);
     }
     if (config.email) {
       this.elements.email.value = config.email;
@@ -686,9 +686,8 @@ class OptionsController {
     if (config.deviceName) {
       this.elements.deviceName.value = config.deviceName;
     }
-    if (config.deviceToken) {
-      this.apiClient.setDeviceToken(config.deviceToken);
-    }
+    // Both halves together, clearing any stale token.
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
 
     if (this.elements.enableSync) {
       this.elements.enableSync.checked = config.syncEnabled !== false;
@@ -700,13 +699,12 @@ class OptionsController {
       this.elements.enableHistorySync.checked = config.historySyncEnabled !== false;
     }
     if (this.elements.syncInterval) {
-      this.elements.syncInterval.value = String(config.syncInterval || 5000);
+      this.elements.syncInterval.value = String(
+        config.syncInterval || MySyncPolicy.DEFAULT_SYNC_INTERVAL_MS
+      );
     }
     if (this.elements.enableRealtime) {
       this.elements.enableRealtime.checked = config.enableRealtime !== false;
-    }
-    if (this.elements.enableNotifications) {
-      this.elements.enableNotifications.checked = config.enableNotifications !== false;
     }
     if (this.elements.bookmarkSyncEnabled) {
       this.elements.bookmarkSyncEnabled.checked = config.bookmarkSyncEnabled !== false;
@@ -731,21 +729,74 @@ class OptionsController {
   }
 
   async saveConfiguration(updates) {
-    const current = await this.storage.getConfig();
-    const next = { ...current, ...updates };
-    await this.storage.setConfig(next);
-    await this.notifyBackground(next);
+    // Pass only the updates: setConfig merges and enforces the pairing
+    // guard (server/email change without a fresh token clears the old
+    // token). Merging a possibly stale full copy here first would smuggle
+    // the old token alongside a new server URL.
+    const previous = await this.storage.getConfig();
+    const next = await this.storage.setConfig(updates || {});
+    this.apiClient.configure(next.serverUrl, next.deviceToken);
+    // The background needs the pre-save config to detect pairing-cleared /
+    // account-changed transitions, since storage already holds `next`.
+    await this.notifyBackground(next, previous);
     return next;
   }
 
-  async notifyBackground(config) {
+  async notifyBackground(config, previousConfig) {
     try {
-      await ext.runtime.sendMessage({ type: 'UPDATE_CONFIG', config });
+      const response = await ext.runtime.sendMessage({
+        type: 'UPDATE_CONFIG',
+        config,
+        previousConfig: previousConfig || null
+      });
+      return !response || response.success !== false;
     } catch (error) {
       if (!isBackgroundUnavailableError(error)) {
         logger.warn('Failed to notify background:', error);
       }
+      return false;
     }
+  }
+
+  /**
+   * Ask for host permission for exactly this server origin (user-gesture
+   * contexts: pairing/test clicks). Declining is not fatal — the request is
+   * still attempted, since a CORS-enabled server may answer without the
+   * grant — but the user is told sync may fail until it is granted.
+   */
+  async ensureServerHostPermission(serverUrl) {
+    const granted = await MySyncPolicy.requestServerHostPermission(serverUrl);
+    if (!granted) {
+      const pattern = MySyncPolicy.serverOriginPattern(serverUrl);
+      this.showNotification(
+        `Host permission for ${pattern || serverUrl} was not granted. ` +
+        'Continuing anyway; if sync fails, use Test connection and allow access to this server.'
+      );
+    }
+    return granted;
+  }
+
+  /** Persist a successful pairing atomically (server + fresh token together). */
+  async savePairing({ serverUrl, deviceName, email, response }) {
+    const deviceToken = response?.device_token || response?.deviceToken || '';
+    const deviceId = response?.device_id || response?.deviceId || '';
+    const next = await this.saveConfiguration({
+      serverUrl,
+      deviceName,
+      // Never carry a previous account's email into a new pairing.
+      email: email !== undefined ? email : response?.email || '',
+      deviceToken,
+      deviceId: deviceId || '',
+      tokenExpiresAt: response?.expires_at || response?.expiresAt || ''
+    });
+    await this.storage.setDeviceInfo({
+      id: deviceId || null,
+      name: deviceName,
+      browser: detectBrowser(),
+      registeredAt: Date.now()
+    });
+    this.currentDeviceId = deviceId || null;
+    return { next, deviceToken, deviceId };
   }
 
   async testConnection() {
@@ -754,11 +805,14 @@ class OptionsController {
       return;
     }
 
+    await this.ensureServerHostPermission(serverUrl);
     this.showLoading('Testing connection...');
-    this.apiClient.setServerUrl(serverUrl);
+    // Tokenless: a health probe must never carry the paired token to a
+    // server URL typed into the form.
+    const client = APIClient.tokenless(serverUrl);
 
     try {
-      const response = await this.apiClient.healthCheck();
+      const response = await client.healthCheck();
       this.hideLoading();
       this.showStatus('connected', response?.status ? `Server: ${response.status}` : 'Server reachable');
     } catch (error) {
@@ -783,29 +837,30 @@ class OptionsController {
       this.showNotification('Using dev@local for testing');
     }
 
+    await this.ensureServerHostPermission(serverUrl);
     this.showLoading('Requesting magic link...');
-    this.apiClient.setServerUrl(serverUrl);
+    // Tokenless client, and nothing is saved before the request: saving the
+    // new server/email first used to leave the old token paired with the
+    // new server for the background to sync to.
+    const client = APIClient.tokenless(serverUrl);
 
     try {
-      await this.saveConfiguration({ serverUrl, email: finalEmail, deviceName });
-      const response = await this.apiClient.requestMagicLink(finalEmail, deviceName);
+      const response = await client.requestMagicLink(finalEmail, deviceName);
       this.hideLoading();
       const deviceToken = response?.device_token || response?.deviceToken;
-      const deviceId = response?.device_id || response?.deviceId;
       if (deviceToken) {
-        this.apiClient.setDeviceToken(deviceToken);
-        await this.saveConfiguration({ deviceToken });
-        await this.storage.setDeviceInfo({
-          id: deviceId || null,
-          name: deviceName,
-          browser: detectBrowser(),
-          registeredAt: Date.now()
+        const { deviceId } = await this.savePairing({
+          serverUrl, deviceName, email: finalEmail, response
         });
         await this.showConnectedSection(deviceId || '-', serverUrl);
         this.showNotification('Device activated (dev mode)');
         return;
       }
 
+      // Magic link sent: now record where activation should happen. If the
+      // server/email changed, setConfig clears the old pairing (re-pair
+      // required) rather than mixing accounts.
+      await this.saveConfiguration({ serverUrl, email: finalEmail, deviceName });
       this.showStatus('connected', response?.message || 'Magic link sent');
       this.showActivationSection(response?.token || '');
     } catch (error) {
@@ -827,25 +882,13 @@ class OptionsController {
       return;
     }
 
+    await this.ensureServerHostPermission(serverUrl);
     this.showLoading('Activating device...');
-    this.apiClient.setServerUrl(serverUrl);
+    const client = APIClient.tokenless(serverUrl);
 
     try {
-      const browserName = detectBrowser();
-      const response = await this.apiClient.activateDevice(token, deviceName, browserName);
-      this.apiClient.setDeviceToken(response.device_token || response.deviceToken);
-
-      const deviceToken = response.device_token || response.deviceToken;
-      const deviceId = response.device_id || response.deviceId;
-      const email = response.email;
-
-      await this.saveConfiguration({ serverUrl, deviceName, deviceToken, email });
-      await this.storage.setDeviceInfo({
-        id: deviceId,
-        name: deviceName,
-        browser: browserName,
-        registeredAt: Date.now()
-      });
+      const response = await client.activateDevice(token, deviceName, detectBrowser());
+      const { deviceId } = await this.savePairing({ serverUrl, deviceName, response });
 
       this.hideLoading();
       await this.showConnectedSection(deviceId, serverUrl);
@@ -871,10 +914,15 @@ class OptionsController {
 
     const serverUrl = config.serverUrl.replace(/\/$/, '');
     const email = config.email || '';
+    const formUrl = this.elements.serverUrl.value.trim().replace(/\/$/, '');
+    if (formUrl && formUrl !== serverUrl) {
+      this.showNotification(
+        `Pairing code will be generated on the paired server (${serverUrl}), not the URL in the form.`
+      );
+    }
 
     this.showLoading('Generating pairing code...');
-    this.apiClient.setServerUrl(serverUrl);
-    this.apiClient.setDeviceToken(config.deviceToken);
+    this.apiClient.configure(serverUrl, config.deviceToken);
 
     try {
       const response = await this.apiClient.requestPairingCode(email);
@@ -900,24 +948,13 @@ class OptionsController {
       return;
     }
 
+    await this.ensureServerHostPermission(serverUrl);
     this.showLoading('Registering device...');
-    this.apiClient.setServerUrl(serverUrl);
+    const client = APIClient.tokenless(serverUrl);
 
     try {
-      const browserName = detectBrowser();
-      const response = await this.apiClient.registerDeviceWithPairing(code, deviceName, browserName);
-      const deviceToken = response.device_token || response.deviceToken;
-      const deviceId = response.device_id || response.deviceId;
-      const email = response.email;
-
-      this.apiClient.setDeviceToken(deviceToken);
-      await this.saveConfiguration({ serverUrl, deviceName, deviceToken, email });
-      await this.storage.setDeviceInfo({
-        id: deviceId,
-        name: deviceName,
-        browser: browserName,
-        registeredAt: Date.now()
-      });
+      const response = await client.registerDeviceWithPairing(code, deviceName, detectBrowser());
+      const { deviceId } = await this.savePairing({ serverUrl, deviceName, response });
 
       this.hideLoading();
       await this.showConnectedSection(deviceId, serverUrl);
@@ -941,24 +978,13 @@ class OptionsController {
       return;
     }
 
+    await this.ensureServerHostPermission(serverUrl);
     this.showLoading('Activating device...');
-    this.apiClient.setServerUrl(serverUrl);
+    const client = APIClient.tokenless(serverUrl);
 
     try {
-      const browserName = detectBrowser();
-      const response = await this.apiClient.activateInvite(token, deviceName, browserName);
-      const deviceToken = response.device_token || response.deviceToken;
-      const deviceId = response.device_id || response.deviceId;
-      const email = response.email;
-
-      this.apiClient.setDeviceToken(deviceToken);
-      await this.saveConfiguration({ serverUrl, deviceName, deviceToken, email });
-      await this.storage.setDeviceInfo({
-        id: deviceId,
-        name: deviceName,
-        browser: browserName,
-        registeredAt: Date.now()
-      });
+      const response = await client.activateInvite(token, deviceName, detectBrowser());
+      const { deviceId } = await this.savePairing({ serverUrl, deviceName, response });
 
       this.hideLoading();
       await this.showConnectedSection(deviceId, serverUrl);
@@ -972,19 +998,54 @@ class OptionsController {
     }
   }
 
-  async disconnectDevice() {
-    this.showLoading('Disconnecting...');
-    try {
-      await this.saveConfiguration({ deviceToken: '' });
-      await this.storage.setDeviceInfo({ id: null });
-      this.apiClient.setDeviceToken(null);
-      this.hideLoading();
-      this.showSetupSection();
-      this.showNotification('Device disconnected');
-    } catch (error) {
-      this.hideLoading();
-      this.showStatus('error', `Failed to disconnect: ${error.message}`);
+  disconnectDevice() {
+    this.openDangerConfirm({
+      title: 'Disconnect this device?',
+      bodyHtml:
+        '<p>This browser will stop syncing and its local synced caches ' +
+        '(remote tabs, history cache, queued events, bookmark sync state) ' +
+        'will be cleared. Your settings, browser bookmarks and browser ' +
+        'history are kept, and data already on the server is not deleted. ' +
+        'You will need to pair again to resume sync.</p>',
+      confirmLabel: 'Disconnect',
+      onConfirm: async () => {
+        this.showLoading('Disconnecting...');
+        try {
+          await this.performDisconnect();
+          this.hideLoading();
+          this.showNotification('Device disconnected');
+        } catch (error) {
+          this.hideLoading();
+          this.showStatus('error', `Failed to disconnect: ${error.message}`);
+        }
+      }
+    });
+  }
+
+  /**
+   * Clear pairing and all derived state. Saving an empty token makes the
+   * background run the shared reset (realtime/timers/alarms stopped, caches
+   * cleared); if the background is unavailable, reset storage directly.
+   */
+  async performDisconnect() {
+    const previous = await this.storage.getConfig();
+    const next = await this.storage.setConfig({
+      deviceToken: '',
+      deviceId: '',
+      tokenExpiresAt: ''
+    });
+    this.apiClient.configure(next.serverUrl, null);
+    const notified = await this.notifyBackground(next, previous);
+    if (!notified) {
+      await this.storage.resetDerivedState({ clearPairing: true });
     }
+    // Drop this page's in-memory derived caches too.
+    this._optLastQuotaData = null;
+    this.lastHistoryItems = [];
+    this.currentDeviceId = null;
+    await this.updateQuotaPanel();
+    await this.updateDeviceList();
+    this.showSetupSection();
   }
 
   async renameDevice() {
@@ -1001,8 +1062,7 @@ class OptionsController {
       return;
     }
 
-    this.apiClient.setServerUrl(config.serverUrl);
-    this.apiClient.setDeviceToken(config.deviceToken);
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
 
     try {
       await this.apiClient.updateDeviceName(deviceInfo.id, newName);
@@ -1182,8 +1242,7 @@ class OptionsController {
       }
       if (!this._optQuotaInFlight) {
         this._optQuotaInFlight = (async () => {
-          this.apiClient.setServerUrl(config.serverUrl);
-          this.apiClient.setDeviceToken(config.deviceToken);
+          this.apiClient.configure(config.serverUrl, config.deviceToken);
           const q = await this.apiClient.getQuota();
           this._optLastQuotaData = q;
           this._optQuotaFetchedAt = Date.now();
@@ -1220,28 +1279,53 @@ class OptionsController {
     }
   }
 
+  /**
+   * Delete synced history on the SERVER for the whole account (all
+   * devices). This was previously labelled "Clear local history", which
+   * badly understated its scope.
+   */
   async clearHistory() {
+    const config = await this.storage.getConfig();
+    if (!config.serverUrl || !config.deviceToken) {
+      this.showStatus('error', 'Not connected');
+      return;
+    }
+    this.openDangerConfirm({
+      title: 'Delete synced history on server?',
+      bodyHtml:
+        '<p>This permanently deletes the synced tab history stored on ' +
+        `<strong>${this._escapeHtml(config.serverUrl)}</strong> for your ` +
+        'whole account — <strong>all devices</strong>, not just this ' +
+        'browser. Live open tabs and bookmarks are not deleted, and your ' +
+        'browser\'s own history is untouched. This cannot be undone.</p>',
+      confirmLabel: 'Delete server history',
+      onConfirm: async () => {
+        try {
+          const current = await this.storage.getConfig();
+          this.apiClient.configure(current.serverUrl, current.deviceToken);
+          await this.apiClient.clearHistory();
+          await this.storage.remove('historyEventsCache');
+          await this.storage.remove('queuedEvents');
+          await this.storage.set('lastExtensionActivityAt', Date.now());
+          this.showNotification('Synced history deleted on server');
+          await this.updateHistoryView();
+          await this.updateQuotaPanel({ force: true });
+        } catch (error) {
+          this.showStatus('error', `Failed to delete server history: ${error.message}`);
+        }
+      }
+    });
+  }
+
+  /** Truly local: drop only this browser's cached copy of synced history. */
+  async clearLocalHistoryCache() {
     try {
-      const config = await this.storage.getConfig();
-      if (!config.serverUrl || !config.deviceToken) {
-        this.showStatus('error', 'Not connected');
-        return;
-      }
-
-      this.apiClient.setServerUrl(config.serverUrl);
-      this.apiClient.setDeviceToken(config.deviceToken);
-
-      await this.apiClient.clearHistory();
-      try {
-        await this.storage.remove('historyEventsCache');
-      } catch (e) {
-        /* optional */
-      }
-      this.showNotification('History cleared');
+      await this.storage.remove('historyEventsCache');
+      this.lastHistoryItems = [];
+      this.showNotification('Local history cache cleared (server history unchanged)');
       await this.updateHistoryView();
-      await this.updateQuotaPanel({ force: true });
     } catch (error) {
-      this.showStatus('error', `Failed to clear history: ${error.message}`);
+      this.showStatus('error', `Failed to clear local cache: ${error.message}`);
     }
   }
 
@@ -1269,8 +1353,7 @@ class OptionsController {
         return;
       }
 
-      this.apiClient.setServerUrl(config.serverUrl);
-      this.apiClient.setDeviceToken(config.deviceToken);
+      this.apiClient.configure(config.serverUrl, config.deviceToken);
 
       const deviceInfo = await this.storage.getDeviceInfo();
       this.currentDeviceId = deviceInfo?.id || null;
@@ -1426,11 +1509,7 @@ class OptionsController {
   // the UI returns to the unconnected state. Used after self-revocation or
   // when the server pushes a device_revoked event for our own device_id.
   async clearLocalCredentials() {
-    await this.saveConfiguration({ deviceToken: '' });
-    await this.storage.setDeviceInfo({ id: null });
-    this.apiClient.setDeviceToken(null);
-    this.currentDeviceId = null;
-    this.showSetupSection();
+    await this.performDisconnect();
     await this.updateDeviceList();
   }
 
@@ -1440,9 +1519,12 @@ class OptionsController {
       syncEnabled: this.elements.enableSync?.checked ?? true,
       bookmarkSyncEnabled,
       historySyncEnabled: this.elements.enableHistorySync?.checked ?? true,
-      syncInterval: parseInt(this.elements.syncInterval?.value || '5000', 10),
-      enableRealtime: this.elements.enableRealtime?.checked ?? true,
-      enableNotifications: this.elements.enableNotifications?.checked ?? true
+      syncInterval: parseInt(
+        this.elements.syncInterval?.value ||
+          String(MySyncPolicy.DEFAULT_SYNC_INTERVAL_MS),
+        10
+      ),
+      enableRealtime: this.elements.enableRealtime?.checked ?? true
     };
 
     // Keep the Bookmarks tab checkbox in sync with the Sync tab toggle
@@ -1462,7 +1544,7 @@ class OptionsController {
     }
     // Must match `getPeriodicSyncAlarmMinutes` in background.js: alarms are
     // minute-based fallbacks; sub-minute options use setInterval in the worker.
-    const ms = config.syncInterval || 300000;
+    const ms = config.syncInterval || MySyncPolicy.DEFAULT_SYNC_INTERVAL_MS;
     const rounded = Math.round(ms / 60000);
     const periodMinutes = Math.max(1, Math.min(24 * 60, rounded < 1 ? 1 : rounded));
     ext.alarms.create('periodicSync', {
@@ -1596,8 +1678,7 @@ class OptionsController {
         return;
       }
 
-      this.apiClient.setServerUrl(config.serverUrl);
-      this.apiClient.setDeviceToken(config.deviceToken);
+      this.apiClient.configure(config.serverUrl, config.deviceToken);
 
       const syncState = await this.storage.getSyncState();
       const serverUnreachable = syncState?.serverReachable === false;
@@ -1796,8 +1877,7 @@ class OptionsController {
         return;
       }
 
-      this.apiClient.setServerUrl(config.serverUrl);
-      this.apiClient.setDeviceToken(config.deviceToken);
+      this.apiClient.configure(config.serverUrl, config.deviceToken);
 
       const selectedDevice = this.elements.rawDeviceFilter?.value || '';
       const selectedType = this.elements.eventTypeFilter?.value || '';
@@ -1980,8 +2060,7 @@ class OptionsController {
       const config = await this.storage.getConfig();
       if (!config.serverUrl || !config.deviceToken) return;
 
-      this.apiClient.setServerUrl(config.serverUrl);
-      this.apiClient.setDeviceToken(config.deviceToken);
+      this.apiClient.configure(config.serverUrl, config.deviceToken);
 
       const selectedDevice = this.elements.rawDeviceFilter?.value || '';
       const response = await this.apiClient.getHistory({
@@ -2487,7 +2566,11 @@ class OptionsController {
   }
 
   async openTab(url) {
-    if (!url) return;
+    if (!MySyncPolicy.isOpenableUrl(url)) {
+      // javascript:/data:/file:/extension URLs from synced data stay inert.
+      this.showNotification('This link type cannot be opened from MySync.');
+      return;
+    }
     try {
       await ext.tabs.create({ url, active: true });
     } catch (error) {
@@ -2497,8 +2580,11 @@ class OptionsController {
   }
 
   async openWindowTabs(urls) {
-    const clean = (urls || []).filter(Boolean);
-    if (clean.length === 0) return;
+    const clean = (urls || []).filter((u) => MySyncPolicy.isOpenableUrl(u));
+    if (clean.length === 0) {
+      this.showNotification('No openable (http/https) tabs in this window.');
+      return;
+    }
     if (clean.length === 1) {
       await this.openTab(clean[0]);
       return;
@@ -2539,7 +2625,7 @@ class OptionsController {
       if (typeof bindTabFaviconImg === 'function') {
         bindTabFaviconImg(img, normalized.faviconUrl, normalized.url);
       } else {
-        img.src = normalized.faviconUrl || '';
+        img.src = MySyncPolicy.sanitizeFaviconUrl(normalized.faviconUrl || '');
       }
       main.appendChild(img);
     }
@@ -2608,26 +2694,13 @@ class OptionsController {
   }
 
   async mergeRemoteTabs(incomingDevices, sinceVersion) {
-    if (!sinceVersion || sinceVersion <= 0) {
-      await this.storage.setRemoteTabs(incomingDevices);
-      return;
-    }
-
     const existing = await this.storage.getRemoteTabs();
-    // DB reset detection: no overlapping device IDs means stale cache
-    if (existing && existing.length > 0 && incomingDevices && incomingDevices.length > 0) {
-      const cachedIds = new Set(existing.map((d) => d.device_id));
-      const anyOverlap = incomingDevices.some((d) => cachedIds.has(d.device_id));
-      if (!anyOverlap) {
-        await this.storage.setRemoteTabs(incomingDevices);
-        return;
-      }
-    }
-    const byId = new Map((existing || []).map((device) => [device.device_id, device]));
-    (incomingDevices || []).forEach((device) => {
-      byId.set(device.device_id, device);
-    });
-    await this.storage.setRemoteTabs(Array.from(byId.values()));
+    const merged = MySyncPolicy.mergeRemoteDevices(
+      existing,
+      incomingDevices,
+      sinceVersion
+    );
+    await this.storage.setRemoteTabs(merged);
   }
 
   createHistoryEventRow(item) {
@@ -3028,11 +3101,31 @@ class OptionsController {
       const response = await ext.runtime.sendMessage({ type: 'MANUAL_SYNC' });
       if (response.success) {
         this.hideLoading();
-        this.showNotification('Sync complete');
+        const r = response.result || {};
+        if (r.rateLimited) {
+          const secs = Math.ceil((r.retryAfterMs || 0) / 1000);
+          this.showStatus('error',
+            `Server is rate limiting this device. Sync resumes automatically in ${secs}s.`);
+        } else if (r.error) {
+          this.showStatus('error', `Sync failed: ${r.error}`);
+        } else if (r.skipped) {
+          this.showStatus('error', r.disabled
+            ? 'Sync is disabled in Settings.'
+            : 'Sync already in progress; try again in a moment.');
+        } else if (r.bookmarksSynced === false) {
+          this.showStatus('error', 'Tabs synced, but bookmark sync failed.');
+        } else {
+          this.showNotification('Sync complete');
+        }
         await this.updateHistoryView();
         await this.updateSyncStatusPanel({ forceServerHealth: true });
         return;
       }
+      // Background answered but refused: report it instead of silently
+      // falling through to a direct sync that would mask the refusal.
+      this.hideLoading();
+      this.showStatus('error', `Sync failed: ${response.error || 'Unknown error'}`);
+      return;
     } catch (error) {
       if (!isBackgroundUnavailableError(error)) {
         logger.warn('Background sync failed, falling back to direct sync:', error);
@@ -3057,8 +3150,12 @@ class OptionsController {
       throw new Error('Not configured');
     }
 
-    this.apiClient.setServerUrl(config.serverUrl);
-    this.apiClient.setDeviceToken(config.deviceToken);
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
+    try {
+      await MySyncPolicy.refreshTokenIfNeeded(this.storage, this.apiClient);
+    } catch (e) {
+      logger.warn('Device token refresh failed; continuing with current token:', e);
+    }
 
     const syncState = await this.storage.getSyncState();
     let lastServerVersion = syncState?.lastServerVersion || 0;
@@ -3066,16 +3163,15 @@ class OptionsController {
     const tabs = await this.captureLocalSnapshot();
     await this.storage.setTabSnapshot(tabs);
 
-    let snapshotResponse = null;
-    if (tabs.length > 0) {
-      snapshotResponse = await this.apiClient.uploadSnapshot({
-        version: Date.now(),
-        tabs
-      });
-      const snapshotVersion = snapshotResponse?.server_version || snapshotResponse?.serverVersion;
-      if (typeof snapshotVersion === 'number' && snapshotVersion > lastServerVersion) {
-        lastServerVersion = snapshotVersion;
-      }
+    // Upload even when empty (explicit allow_empty) so stale live tabs clear.
+    const snapshotResponse = await this.apiClient.uploadSnapshot({
+      version: Date.now(),
+      tabs,
+      allowEmpty: tabs.length === 0
+    });
+    const snapshotVersion = snapshotResponse?.server_version || snapshotResponse?.serverVersion;
+    if (typeof snapshotVersion === 'number' && snapshotVersion > lastServerVersion) {
+      lastServerVersion = snapshotVersion;
     }
 
     const existingRemote = (await this.storage.getRemoteTabs()) || [];
@@ -3109,13 +3205,14 @@ class OptionsController {
     const windows = await ext.windows.getAll({ populate: true });
     const tabs = [];
     for (const window of windows) {
+      if (window.incognito) continue;
       for (const tab of window.tabs) {
-        if (!this.isRestrictedUrl(tab.url)) {
+        if (!tab.incognito && !this.isRestrictedUrl(tab.url)) {
           tabs.push({
             tabId: tab.id,
             url: tab.url,
             title: tab.title || '',
-            faviconUrl: tab.favIconUrl || '',
+            faviconUrl: MySyncPolicy.sanitizeFaviconUrl(tab.favIconUrl || ''),
             windowId: tab.windowId,
             pinned: tab.pinned,
             discarded: tab.discarded,
@@ -3128,17 +3225,8 @@ class OptionsController {
   }
 
   isRestrictedUrl(url) {
-    if (!url) return true;
-    const restrictedSchemes = [
-      'chrome://',
-      'chrome-extension://',
-      'moz-extension://',
-      'about:',
-      'file://',
-      'edge://',
-      'opera://'
-    ];
-    return restrictedSchemes.some(scheme => url.startsWith(scheme));
+    // Shared allowlist (http/https only); see shared/policy.js.
+    return MySyncPolicy.isRestrictedUrl(url);
   }
 
   showActivationSection(token = '') {
@@ -3157,6 +3245,16 @@ class OptionsController {
   }
 
   async refreshPairedStatusFromStorage() {
+    const config = await this.storage.getConfig();
+    if (config.serverUrl && config.deviceToken &&
+        !(await MySyncPolicy.hasServerHostPermission(config.serverUrl))) {
+      this.showStatus(
+        'warning',
+        'Paired, but host permission for this server is not granted. ' +
+        'Click Test connection and allow access, or sync may fail.'
+      );
+      return;
+    }
     const st = await this.storage.getSyncState();
     if (st?.serverReachable === false) {
       this.showStatus(
@@ -3241,10 +3339,8 @@ class OptionsController {
   }
 
   async saveBookmarkSettings() {
-    const current = await this.storage.getConfig();
     const bmEnabled = this.elements.bookmarkSyncEnabled?.checked !== false;
     const next = {
-      ...current,
       bookmarkSyncEnabled: bmEnabled,
       bookmarkSyncDirection: this.elements.bookmarkSyncDirection?.value || 'bidirectional',
       bookmarkConflictAction: this.elements.bookmarkConflictAction?.value || 'auto_merge',
@@ -3451,11 +3547,16 @@ class OptionsController {
     titleEl.textContent = isSep ? '— separator —' : n.title || '(no title)';
     row.appendChild(titleEl);
     if (!isSep && n.url) {
-      const urlEl = document.createElement('a');
+      // Only http/https (and about:blank) get a live href; other schemes
+      // from synced data render as inert text.
+      const openable = MySyncPolicy.isOpenableUrl(n.url);
+      const urlEl = document.createElement(openable ? 'a' : 'span');
       urlEl.className = 'bookmark-tree__url';
-      urlEl.href = n.url;
-      urlEl.target = '_blank';
-      urlEl.rel = 'noopener noreferrer';
+      if (openable) {
+        urlEl.href = n.url;
+        urlEl.target = '_blank';
+        urlEl.rel = 'noopener noreferrer';
+      }
       urlEl.textContent = n.url;
       row.appendChild(urlEl);
     }
@@ -3888,8 +3989,7 @@ class OptionsController {
     }
 
     const cfg = await this.storage.getConfig();
-    this.apiClient.setServerUrl(cfg.serverUrl);
-    this.apiClient.setDeviceToken(cfg.deviceToken);
+    this.apiClient.configure(cfg.serverUrl, cfg.deviceToken);
 
     const statusVal = this.elements.histSessionsStatus?.value || 'all';
     const opt = {
@@ -4055,11 +4155,13 @@ class OptionsController {
       const closedDisplay = !closedAt && isOpen ? '—' : closedCell;
       const shortCorr = corr.length > 14 ? `${corr.slice(0, 14)}…` : corr;
       const rawUrl = row.url || '';
-      const href = rawUrl ? rawUrl : '#';
+      const openable = MySyncPolicy.isOpenableUrl(rawUrl);
       const urlDisplay = this._truncateHistorySessionUrlForDisplay(rawUrl);
       addCell('td', 'hist-session-title', row.title || '');
       const urlTd = document.createElement('td'); urlTd.className = 'hist-url';
-      const urlA = document.createElement('a'); urlA.href = href; urlA.target = '_blank'; urlA.rel = 'noopener'; urlA.textContent = urlDisplay;
+      const urlA = document.createElement(openable ? 'a' : 'span');
+      if (openable) { urlA.href = rawUrl; urlA.target = '_blank'; urlA.rel = 'noopener'; }
+      urlA.textContent = urlDisplay;
       if (rawUrl) urlA.title = rawUrl;
       urlTd.appendChild(urlA); tr.appendChild(urlTd);
       addCell('td', '', devLabel, did);
@@ -4216,30 +4318,80 @@ class OptionsController {
       this.showNotification('Not connected');
       return;
     }
-    this.apiClient.setServerUrl(config.serverUrl);
-    this.apiClient.setDeviceToken(config.deviceToken);
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
     try {
       await this.apiClient.purgeSyncedData();
-      await this.storage.remove('cachedQuotaResponse');
-      await this.storage.remove('historyEventsCache');
-      await this.storage.setRemoteTabs([]);
+      // Full derived-state reset with an empty-server baseline, via the
+      // background so in-memory state/timers reset too. Without this the
+      // next sync re-uploads queued events/bookmarks and resurrects the
+      // purged data. Devices stay paired; local bookmarks/history stay.
+      let reset = false;
+      try {
+        const response = await ext.runtime.sendMessage({
+          type: 'RESET_DERIVED_STATE',
+          clearPairing: false,
+          bookmarkBaseline: 'empty-server',
+          historyImport: 'mark-current'
+        });
+        reset = !!(response && response.success);
+      } catch (e) {
+        reset = false;
+      }
+      if (!reset) {
+        await this.storage.resetDerivedState({
+          clearPairing: false,
+          bookmarkBaseline: 'empty-server',
+          historyImport: 'mark-current'
+        });
+      }
       this.showNotification('Server data deleted');
+      await this.updateHistoryView();
+      await this.updateQuotaPanel({ force: true });
     } catch (e) {
       this.showNotification(`Delete failed: ${(e && e.message) || e}`);
     }
   }
 
-  async exportAllExtensionData() {
-    try {
-      const data = await this.storage.exportData();
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      void ext.downloads.download({ url, filename: 'mysync-extension-backup.json', saveAs: true });
-      URL.revokeObjectURL(url);
-      this.showNotification('Export started');
-    } catch (e) {
-      this.showNotification(`Export failed: ${(e && e.message) || e}`);
-    }
+  exportAllExtensionData() {
+    this.openDangerConfirm({
+      title: 'Export extension data?',
+      bodyHtml:
+        '<p>The backup contains your server URL, email, settings, synced ' +
+        'tab/history caches and bookmark sync state. Treat it as private.</p>' +
+        '<p>By default the <strong>device token is excluded</strong>, so the ' +
+        'backup alone cannot access your account; you would pair again after ' +
+        'importing.</p>' +
+        '<div class="checkbox-group">' +
+        '<input type="checkbox" id="exportIncludeToken">' +
+        '<label for="exportIncludeToken">Include device token ' +
+        '(anyone with this file can access my synced account)</label>' +
+        '</div>',
+      confirmLabel: 'Export',
+      onConfirm: async () => {
+        const includeToken =
+          document.getElementById('exportIncludeToken')?.checked === true;
+        try {
+          const data = await this.storage.exportData({ includeToken });
+          const blob = new Blob([JSON.stringify(data, null, 2)], {
+            type: 'application/json'
+          });
+          const url = URL.createObjectURL(blob);
+          void ext.downloads.download({
+            url,
+            filename: includeToken
+              ? 'mysync-extension-backup-WITH-TOKEN.json'
+              : 'mysync-extension-backup.json',
+            saveAs: true
+          });
+          URL.revokeObjectURL(url);
+          this.showNotification(includeToken
+            ? 'Export started — file contains your device token, keep it secret'
+            : 'Export started (device token excluded)');
+        } catch (e) {
+          this.showNotification(`Export failed: ${(e && e.message) || e}`);
+        }
+      }
+    });
   }
 
   async importExtensionDataFromFile(ev) {
@@ -4247,10 +4399,65 @@ class OptionsController {
     const file = input && input.files && input.files[0];
     if (!file) return;
     try {
+      if (file.size > 10 * 1024 * 1024) {
+        throw new Error('Backup file is larger than 10 MB');
+      }
       const text = await file.text();
       const parsed = JSON.parse(text);
-      await this.storage.importData(parsed);
-      this.showNotification('Data imported — reload this page');
+      // Validate schema/keys/types before showing the confirmation, so the
+      // target shown to the user is the target that will actually be used.
+      const clean = this.storage.validateImportData(parsed);
+      const importedConfig = clean.config || {};
+      const server = importedConfig.serverUrl || '(no server in backup)';
+      const email = importedConfig.email || '(no email in backup)';
+      const hasToken = !!importedConfig.deviceToken;
+      this.openDangerConfirm({
+        title: 'Import backup and replace current data?',
+        bodyHtml:
+          '<p>This replaces <strong>all</strong> extension data in this ' +
+          'browser (settings, caches and pairing) with the backup.</p>' +
+          `<p>Backup server: <strong>${this._escapeHtml(server)}</strong><br>` +
+          `Backup email: <strong>${this._escapeHtml(email)}</strong><br>` +
+          (hasToken
+            ? 'The backup <strong>includes a device token</strong>; this ' +
+              'browser will be paired to that account.'
+            : 'The backup has <strong>no device token</strong>; this browser ' +
+              'will be unpaired and synced caches will be cleared.') +
+          '</p>',
+        confirmLabel: 'Import and replace',
+        onConfirm: async () => {
+          try {
+            if (importedConfig.serverUrl) {
+              await this.ensureServerHostPermission(importedConfig.serverUrl);
+            }
+            await this.storage.importData(parsed);
+            const config = await this.storage.getConfig();
+            this.apiClient.configure(config.serverUrl, config.deviceToken);
+            if (config.serverUrl && config.deviceToken) {
+              await this.notifyBackground(config);
+            } else {
+              // Unpaired import: clear derived caches so nothing from the
+              // backup (or the previous account) resurrects on next pairing.
+              let reset = false;
+              try {
+                const response = await ext.runtime.sendMessage({
+                  type: 'RESET_DERIVED_STATE',
+                  clearPairing: true
+                });
+                reset = !!(response && response.success);
+              } catch (e) {
+                reset = false;
+              }
+              if (!reset) {
+                await this.storage.resetDerivedState({ clearPairing: true });
+              }
+            }
+            this.showNotification('Data imported — reload this page');
+          } catch (e) {
+            this.showNotification(`Import failed: ${(e && e.message) || e}`);
+          }
+        }
+      });
     } catch (e) {
       this.showNotification(`Import failed: ${(e && e.message) || e}`);
     } finally {
@@ -4270,8 +4477,7 @@ class OptionsController {
         const deviceInfo = await this.storage.getDeviceInfo();
         const deviceId = deviceInfo && deviceInfo.id;
         if (config.serverUrl && config.deviceToken && deviceId) {
-          this.apiClient.setServerUrl(config.serverUrl);
-          this.apiClient.setDeviceToken(config.deviceToken);
+          this.apiClient.configure(config.serverUrl, config.deviceToken);
           try {
             await this.apiClient.revokeDevice(deviceId);
           } catch (e) {
@@ -4279,7 +4485,11 @@ class OptionsController {
           }
         }
         try {
+          // Stop the background first (empty token/server): otherwise its
+          // timers/realtime could write state back after the wipe.
+          await this.notifyBackground({ serverUrl: '', deviceToken: '' });
           await this.storage.clear();
+          this.apiClient.configure(null, null);
           this.showNotification('Local data cleared');
           window.location.reload();
         } catch (e) {

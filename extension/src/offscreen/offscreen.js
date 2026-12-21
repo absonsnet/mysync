@@ -14,6 +14,7 @@ function buildWebSocketUrl(serverUrl, deviceToken) {
 }
 
 function scheduleReconnect() {
+  if (!config?.serverUrl || !config?.deviceToken) return;
   if (reconnectTimer) return;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
@@ -28,34 +29,42 @@ function connect() {
   }
 
   const wsUrl = buildWebSocketUrl(config.serverUrl, config.deviceToken);
+  let ws;
   try {
-    socket = new WebSocket(wsUrl);
+    ws = new WebSocket(wsUrl);
+    socket = ws;
   } catch (error) {
     logger.warn('Failed to create WebSocket:', error);
     scheduleReconnect();
     return;
   }
 
-  socket.onopen = () => {
+  ws.onopen = () => {
     backoffMs = 5000;
     logger.log('WebSocket connected');
   };
 
-  socket.onmessage = (event) => {
+  ws.onmessage = (event) => {
     if (!event?.data) return;
     if (event.data === 'pong' || String(event.data).includes('"ping"') || String(event.data).includes('"connected"')) return;
     ext.runtime.sendMessage({ type: 'REALTIME_NOTIFY', payload: event.data }).catch(() => {});
   };
 
-  socket.onerror = () => {
+  ws.onerror = () => {
     try {
-      socket.close();
+      ws.close();
     } catch (error) {
       // ignore
     }
   };
 
-  socket.onclose = () => {
+  ws.onclose = () => {
+    // Only the current socket may schedule a reconnect. A socket closed by
+    // stop() (disconnect/revoke) or replaced by a newer START must not
+    // resurrect a connection with stale credentials.
+    if (socket !== ws) {
+      return;
+    }
     socket = null;
     scheduleReconnect();
   };
@@ -67,8 +76,9 @@ function stop() {
     reconnectTimer = null;
   }
   if (socket) {
-    socket.close();
+    const ws = socket;
     socket = null;
+    ws.close();
   }
 }
 

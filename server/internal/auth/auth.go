@@ -22,21 +22,29 @@ import (
 // authed request while snapshot/events hold other table locks.
 const lastSeenThrottleInterval = 5 * time.Second
 
+// maxLastSeenEntries bounds the in-process last-seen throttle map. Entries
+// older than the throttle interval can never cause a skip, so sweeping them
+// once the map grows past this size loses nothing; without a bound, every
+// device that ever authenticated left a permanent entry.
+const maxLastSeenEntries = 1024
+
 // Service handles authentication operations
 type Service struct {
 	db     *storage.DB
 	config *config.Config
 
 	// lastSeenAt maps deviceID -> time of the last successful last_seen
-	// write (in-process, best-effort).
-	lastSeenAt sync.Map
+	// write (in-process, best-effort, bounded by maxLastSeenEntries).
+	lastSeenMu sync.Mutex
+	lastSeenAt map[string]time.Time
 }
 
 // NewService creates a new authentication service
 func NewService(db *storage.DB, config *config.Config) *Service {
 	return &Service{
-		db:     db,
-		config: config,
+		db:         db,
+		config:     config,
+		lastSeenAt: make(map[string]time.Time),
 	}
 }
 
@@ -249,6 +257,7 @@ func (s *Service) consumeTokenAndCreateDevice(token, tokenType, deviceName, brow
 	); err != nil {
 		return nil, fmt.Errorf("failed to store device token: %w", err)
 	}
+	_ = cleanupAuthTokensTx(tx, now)
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -262,6 +271,22 @@ func (s *Service) consumeTokenAndCreateDevice(token, tokenType, deviceName, brow
 		Email:       email,
 		ExpiresAt:   expiresAt,
 	}, nil
+}
+
+// cleanupAuthTokensTx deletes dead auth_tokens rows in bounded batches:
+// expired rows of any type, and revoked rows older than a week. Deleting a
+// revoked/expired device-token row is safe — a missing row is treated as
+// revoked by isTokenRevoked, and an expired JWT fails expiry anyway. Run on
+// every mint so the table cannot grow without bound; failures are the
+// caller's to treat as best-effort or fatal.
+func cleanupAuthTokensTx(tx *sql.Tx, now time.Time) error {
+	_, err := tx.Exec(`
+		DELETE FROM auth_tokens WHERE id IN (
+			SELECT id FROM auth_tokens
+			WHERE expires_at <= ? OR (revoked = TRUE AND created_at < ?)
+			LIMIT 1000
+		)`, now, now.Add(-7*24*time.Hour))
+	return err
 }
 
 // storeAuthTokenReplacingPrior stores a single-use token after revoking any
@@ -289,6 +314,8 @@ func (s *Service) storeAuthTokenReplacingPrior(token *models.AuthToken) error {
 	); err != nil {
 		return err
 	}
+	// Best-effort housekeeping on mint; never block issuing a token on it.
+	_ = cleanupAuthTokensTx(tx, time.Now())
 	return tx.Commit()
 }
 
@@ -439,7 +466,13 @@ func (s *Service) RevokeDevice(deviceID, userID string) error {
 		return err
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.lastSeenMu.Lock()
+	delete(s.lastSeenAt, deviceID)
+	s.lastSeenMu.Unlock()
+	return nil
 }
 
 // UpdateDeviceLastSeen updates the last seen timestamp for a device
@@ -448,17 +481,37 @@ func (s *Service) UpdateDeviceLastSeen(deviceID string) error {
 		return nil
 	}
 	now := time.Now()
-	if t, ok := s.lastSeenAt.Load(deviceID); ok {
-		if now.Sub(t.(time.Time)) < lastSeenThrottleInterval {
-			return nil
-		}
+	s.lastSeenMu.Lock()
+	if s.lastSeenAt == nil {
+		s.lastSeenAt = make(map[string]time.Time)
 	}
+	if t, ok := s.lastSeenAt[deviceID]; ok && now.Sub(t) < lastSeenThrottleInterval {
+		s.lastSeenMu.Unlock()
+		return nil
+	}
+	s.lastSeenMu.Unlock()
 	query := `UPDATE devices SET last_seen_at = ? WHERE id = ?`
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		_, err = s.db.Exec(query, now, deviceID)
 		if err == nil {
-			s.lastSeenAt.Store(deviceID, now)
+			s.lastSeenMu.Lock()
+			if len(s.lastSeenAt) >= maxLastSeenEntries {
+				// Sweep entries too old to throttle anything.
+				for id, t := range s.lastSeenAt {
+					if now.Sub(t) >= lastSeenThrottleInterval {
+						delete(s.lastSeenAt, id)
+					}
+				}
+			}
+			// Still full of fresh entries (more distinct devices than the
+			// bound inside one throttle window): skip recording rather
+			// than growing without limit. Worst case is an extra
+			// last_seen write for this device.
+			if len(s.lastSeenAt) < maxLastSeenEntries {
+				s.lastSeenAt[deviceID] = now
+			}
+			s.lastSeenMu.Unlock()
 			return nil
 		}
 		if !isSQLBusy(err) {
@@ -531,6 +584,9 @@ func (s *Service) getUserEmail(userID string) (string, error) {
 // the unique-email constraint.
 func (s *Service) createOrGetUser(email string) (*models.User, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
+	if len(email) > 254 {
+		return nil, fmt.Errorf("email address too long")
+	}
 
 	if _, err := s.db.Exec(
 		`INSERT OR IGNORE INTO users (id, email, created_at, quota_limit_mb, quota_used_bytes)
@@ -578,6 +634,10 @@ func (s *Service) generateDeviceToken(userID, deviceID string) (string, time.Tim
 		DeviceID: deviceID,
 		Type:     "device",
 		RegisteredClaims: jwt.RegisteredClaims{
+			// Unique jti per mint: without it, two tokens minted in the
+			// same second for one device are byte-identical, so rotating
+			// (revoke old + issue new) would revoke the new token too.
+			ID:        uuid.New().String(),
 			ExpiresAt: jwt.NewNumericDate(expiresAt),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 			Issuer:    "mysync-server",
@@ -594,18 +654,96 @@ func (s *Service) generateDeviceToken(userID, deviceID string) (string, time.Tim
 }
 
 func (s *Service) storeDeviceToken(token *models.AuthToken) error {
-	query := `INSERT INTO auth_tokens (id, user_id, device_id, type, token_hash, expires_at, created_at, revoked) 
-			  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.Exec(query, token.ID, token.UserID, token.DeviceID, token.Type, token.TokenHash, token.ExpiresAt, token.CreatedAt, token.Revoked)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(
+		`INSERT INTO auth_tokens (id, user_id, device_id, type, token_hash, expires_at, created_at, revoked)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		token.ID, token.UserID, token.DeviceID, token.Type, token.TokenHash, token.ExpiresAt, token.CreatedAt, token.Revoked,
+	); err != nil {
+		return err
+	}
+	_ = cleanupAuthTokensTx(tx, time.Now())
+	return tx.Commit()
 }
 
 func (s *Service) isTokenRevoked(tokenHash string) (bool, error) {
-	query := `SELECT revoked FROM auth_tokens WHERE token_hash = ?`
-	var revoked bool
-	err := s.db.QueryRow(query, tokenHash).Scan(&revoked)
-	if err == sql.ErrNoRows {
-		return true, nil // Token not found, consider revoked
+	// A token is live only if a non-revoked row exists for its hash. A
+	// missing row (never issued, or cleaned up after expiry/revocation)
+	// counts as revoked. Counting live rows instead of reading an
+	// arbitrary row keeps legacy duplicate-hash rows (identical JWTs
+	// minted in the same second, before jti) from revoking each other.
+	var live int
+	err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM auth_tokens WHERE token_hash = ? AND revoked = FALSE`, tokenHash,
+	).Scan(&live)
+	if err != nil {
+		return true, err
 	}
-	return revoked, err
+	return live == 0, nil
+}
+
+// RotateDeviceToken mints a fresh device JWT for the same user/device and
+// revokes the presented token, atomically: either the old token is dead and
+// the new one stored, or nothing changes. The caller must already have
+// authenticated the old token; this re-checks device state inside the
+// transaction so a device revoked concurrently cannot refresh.
+func (s *Service) RotateDeviceToken(userID, deviceID, oldToken string) (*models.RefreshTokenResponse, error) {
+	now := time.Now()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var revokedAt sql.NullTime
+	err = tx.QueryRow(
+		`SELECT revoked_at FROM devices WHERE id = ? AND user_id = ?`, deviceID, userID,
+	).Scan(&revokedAt)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("device no longer exists")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if revokedAt.Valid {
+		return nil, fmt.Errorf("device has been revoked")
+	}
+
+	res, err := tx.Exec(
+		`UPDATE auth_tokens SET revoked = TRUE
+		 WHERE token_hash = ? AND device_id = ? AND user_id = ? AND type = 'device' AND revoked = FALSE`,
+		hashToken(oldToken), deviceID, userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if rows, _ := res.RowsAffected(); rows != 1 {
+		return nil, fmt.Errorf("token has been revoked")
+	}
+
+	deviceToken, expiresAt, err := s.generateDeviceToken(userID, deviceID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate device token: %w", err)
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO auth_tokens (id, user_id, device_id, type, token_hash, expires_at, created_at, revoked)
+		 VALUES (?, ?, ?, 'device', ?, ?, ?, FALSE)`,
+		uuid.New().String(), userID, deviceID, hashToken(deviceToken), expiresAt, now,
+	); err != nil {
+		return nil, fmt.Errorf("failed to store device token: %w", err)
+	}
+	_ = cleanupAuthTokensTx(tx, now)
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &models.RefreshTokenResponse{
+		DeviceToken: deviceToken,
+		DeviceID:    deviceID,
+		ExpiresAt:   expiresAt.UTC().Format(time.RFC3339),
+	}, nil
 }

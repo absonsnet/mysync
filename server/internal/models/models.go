@@ -138,9 +138,13 @@ type DeviceListResponse struct {
 	Devices []Device `json:"devices"`
 }
 
-// TabsCurrentResponse represents the response for current tabs
+// TabsCurrentResponse represents the response for current tabs.
+// ServerVersion is additive: the user's current version counter, so a
+// client retrying after a snapshot 409 can use the exact base_version
+// instead of guessing from per-device versions. Older clients ignore it.
 type TabsCurrentResponse struct {
-	Devices []TabSnapshot `json:"devices"`
+	Devices       []TabSnapshot `json:"devices"`
+	ServerVersion int64         `json:"server_version,omitempty"`
 }
 
 // HistoryResponse represents paginated history response
@@ -189,8 +193,13 @@ type BookmarksResponse struct {
 }
 
 // BookmarksPutRequest replaces the entire tree when base_version matches.
+// AllowEmpty is additive: an empty nodes list is rejected unless the client
+// explicitly confirms an intentional clear with allow_empty:true, so a
+// glitched client that momentarily reads an empty tree cannot wipe the
+// synced bookmarks. Clients that never send empty trees are unaffected.
 type BookmarksPutRequest struct {
 	BaseVersion *int64         `json:"base_version,omitempty"`
+	AllowEmpty  bool           `json:"allow_empty,omitempty"`
 	Nodes       []BookmarkNode `json:"nodes"`
 }
 
@@ -250,21 +259,43 @@ type PairingRequest struct {
 
 // SnapshotRequest represents tab snapshot upload request.
 //
-// BaseVersion is optional. When > 0 the server enforces optimistic
-// concurrency: the snapshot is only accepted if the user's current
-// server-side version still matches BaseVersion. Legacy clients that
-// omit the field (or send 0) continue to use last-writer-wins.
+// BaseVersion is a pointer so an explicit 0 ("I last saw an empty server")
+// is distinguishable from an omitted field. When present (including 0) the
+// server enforces optimistic concurrency against the user's current
+// version. Omitting it remains accepted for the published v1.2.0 client:
+// its popup/options direct-sync paths never send base_version, and its
+// background sync omits it whenever its last-seen version is 0 — requiring
+// the field would break those paths against any non-empty server. A
+// snapshot only replaces the uploading device's own tabs, so the legacy
+// omission cannot clobber another device's state.
+//
+// AllowEmpty is additive: an empty tabs list is rejected unless the client
+// explicitly confirms an intentional clear with allow_empty:true. The
+// v1.2.0 client only uploads when it captured at least one tab, so the
+// rejection cannot break it.
 type SnapshotRequest struct {
 	Version     int64     `json:"version"`
-	BaseVersion int64     `json:"base_version,omitempty"`
+	BaseVersion *int64    `json:"base_version,omitempty"`
+	AllowEmpty  bool      `json:"allow_empty,omitempty"`
 	Tabs        []TabInfo `json:"tabs"`
 }
 
-// SnapshotResponse represents tab snapshot upload response
+// SnapshotResponse represents tab snapshot upload response.
+// SkippedTabs counts tabs dropped for a non-http(s) or over-long URL;
+// additive, older clients ignore it.
 type SnapshotResponse struct {
 	Acknowledged  bool        `json:"acknowledged"`
 	ServerVersion int64       `json:"server_version"`
 	QuotaStatus   QuotaStatus `json:"quota_status"`
+	SkippedTabs   int         `json:"skipped_tabs,omitempty"`
+}
+
+// RefreshTokenResponse is returned by POST /devices/refresh-token.
+// ExpiresAt is RFC3339.
+type RefreshTokenResponse struct {
+	DeviceToken string `json:"device_token"`
+	DeviceID    string `json:"device_id"`
+	ExpiresAt   string `json:"expires_at"`
 }
 
 // SnapshotConflictResponse is returned with HTTP 409 when base_version
