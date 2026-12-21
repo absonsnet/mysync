@@ -71,7 +71,6 @@ func Migrate(db *DB) error {
 		createBookmarkStateTable,
 		createBookmarkNodesTable,
 		createServerMetaTable,
-		createIndices,
 	}
 
 	for i, migration := range migrations {
@@ -82,7 +81,10 @@ func Migrate(db *DB) error {
 
 	// Additive column migrations.  SQLite doesn't support `ADD COLUMN IF NOT
 	// EXISTS`, so we apply them one by one and swallow the duplicate-column
-	// error.  Keep this list append-only.
+	// error.  Keep this list append-only.  These must run before
+	// createIndices: on a database that predates a column (e.g. devices
+	// without revoked_at), an index on that column fails the whole
+	// migration if the column has not been added yet.
 	additive := []struct {
 		table, column, def string
 	}{
@@ -93,6 +95,10 @@ func Migrate(db *DB) error {
 		if err := addColumnIfMissing(db, a.table, a.column, a.def); err != nil {
 			return fmt.Errorf("failed to add %s.%s: %w", a.table, a.column, err)
 		}
+	}
+
+	if _, err := db.Exec(createIndices); err != nil {
+		return fmt.Errorf("failed to create indices: %w", err)
 	}
 
 	return nil
