@@ -12,18 +12,31 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// originAllowed returns true when `origin` matches one of the configured
-// AllowedOrigins entries. The wildcard "*" allows anything. Exact matches are
-// required otherwise; we don't attempt scheme-less or subdomain matching to
-// keep the policy explicit.
+// originAllowed returns true when `origin` may open a realtime stream.
+// Browser-extension origins are always allowed (the extension is the only
+// browser client, matching the CORS policy in router.go); anything else
+// must be listed in ALLOWED_ORIGINS. A literal "*" is honoured only in dev
+// mode — in production it is ignored, exactly as in the CORS middleware,
+// so a leftover "*" in the environment cannot silently open the socket to
+// every website.
 func (r *Router) originAllowed(origin string) bool {
 	if origin == "" {
 		// Non-browser callers (curl, extension background with no Origin set)
 		// are permitted — they still have to present a valid bearer token.
 		return true
 	}
+	if strings.HasPrefix(origin, "chrome-extension://") ||
+		strings.HasPrefix(origin, "moz-extension://") {
+		return true
+	}
 	for _, allowed := range r.config.AllowedOrigins {
-		if allowed == "*" || allowed == origin {
+		if allowed == "*" {
+			if r.config.DevMode {
+				return true
+			}
+			continue
+		}
+		if allowed == origin {
 			return true
 		}
 	}
@@ -56,79 +69,118 @@ func isRevocationFor(payload, deviceID string) bool {
 	return evt.Type == "device_revoked" && evt.DeviceID == deviceID
 }
 
-var (
-	sseMu      sync.Mutex
-	sseClients = map[string]map[chan string]struct{}{}
-	wsMu       sync.Mutex
-	wsClients  = map[string]map[*wsClient]struct{}{}
+// Realtime connection caps. A device normally holds exactly one stream
+// (WS on Chrome, SSE on Firefox); the per-device cap leaves room for a
+// reconnect racing its predecessor, and the per-user cap bounds a runaway
+// or abusive account without bothering real multi-device users.
+const (
+	maxRealtimePerDevice = 4
+	maxRealtimePerUser   = 32
+	// realtimeRevalidateInterval is how often a live stream re-checks that
+	// its device token is still valid. Revocation normally closes the
+	// stream immediately via notifyUser; this is the backstop for a missed
+	// notification and for token expiry mid-stream.
+	realtimeRevalidateInterval = time.Minute
 )
 
-type wsClient struct {
+// realtimeClient is one live WS or SSE stream. send is never closed —
+// notifyUser snapshots clients under the hub lock and then sends without
+// holding it, so closing send would race with a concurrent notify and
+// panic. Teardown is signalled on done instead, closed exactly once by
+// the owning handler after unregistering.
+type realtimeClient struct {
 	userID   string
 	deviceID string
-	conn     *websocket.Conn
 	send     chan string
+	done     chan struct{}
 }
 
-func registerSSE(userID string, ch chan string) {
-	sseMu.Lock()
-	defer sseMu.Unlock()
-	if _, ok := sseClients[userID]; !ok {
-		sseClients[userID] = map[chan string]struct{}{}
+func (c *realtimeClient) closeDone() {
+	select {
+	case <-c.done:
+	default:
+		close(c.done)
 	}
-	sseClients[userID][ch] = struct{}{}
 }
 
-func unregisterSSE(userID string, ch chan string) {
-	sseMu.Lock()
-	defer sseMu.Unlock()
-	if clients, ok := sseClients[userID]; ok {
-		delete(clients, ch)
-		if len(clients) == 0 {
-			delete(sseClients, userID)
+// realtimeHub tracks live streams per user. It lives on the Router (not in
+// package globals) so separate routers — tests, mainly — never share
+// clients, and so notify paths are explicit method calls.
+type realtimeHub struct {
+	mu      sync.Mutex
+	clients map[string]map[*realtimeClient]struct{} // userID -> clients
+}
+
+func newRealtimeHub() *realtimeHub {
+	return &realtimeHub{clients: map[string]map[*realtimeClient]struct{}{}}
+}
+
+// register adds a client unless a cap is hit, in which case it returns
+// false and the caller rejects the connection.
+func (h *realtimeHub) register(c *realtimeClient) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	set := h.clients[c.userID]
+	if len(set) >= maxRealtimePerUser {
+		return false
+	}
+	perDevice := 0
+	for other := range set {
+		if other.deviceID == c.deviceID {
+			perDevice++
+		}
+	}
+	if perDevice >= maxRealtimePerDevice {
+		return false
+	}
+	if set == nil {
+		set = map[*realtimeClient]struct{}{}
+		h.clients[c.userID] = set
+	}
+	set[c] = struct{}{}
+	return true
+}
+
+func (h *realtimeHub) unregister(c *realtimeClient) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if set, ok := h.clients[c.userID]; ok {
+		delete(set, c)
+		if len(set) == 0 {
+			delete(h.clients, c.userID)
 		}
 	}
 }
 
-func registerWS(userID string, client *wsClient) {
-	wsMu.Lock()
-	defer wsMu.Unlock()
-	if _, ok := wsClients[userID]; !ok {
-		wsClients[userID] = map[*wsClient]struct{}{}
+// notify delivers payload to every stream of the user. The client list is
+// snapshotted under the lock; sends happen after unlocking and never block
+// (a slow consumer drops the nudge and catches up on its next poll — except
+// a revocation aimed at that client, which closes the stream outright so a
+// revoked device cannot linger behind a full buffer).
+func (h *realtimeHub) notify(userID, payload string) {
+	h.mu.Lock()
+	set := h.clients[userID]
+	clients := make([]*realtimeClient, 0, len(set))
+	for c := range set {
+		clients = append(clients, c)
 	}
-	wsClients[userID][client] = struct{}{}
-}
+	h.mu.Unlock()
 
-func unregisterWS(userID string, client *wsClient) {
-	wsMu.Lock()
-	defer wsMu.Unlock()
-	if clients, ok := wsClients[userID]; ok {
-		delete(clients, client)
-		if len(clients) == 0 {
-			delete(wsClients, userID)
-		}
-	}
-}
-
-func notifyUser(userID, payload string) {
-	sseMu.Lock()
-	clients := sseClients[userID]
-	sseMu.Unlock()
-	for ch := range clients {
+	for _, c := range clients {
 		select {
-		case ch <- payload:
+		case c.send <- payload:
 		default:
+			if isRevocationFor(payload, c.deviceID) {
+				c.closeDone()
+			}
 		}
 	}
+}
 
-	wsMu.Lock()
-	wsClientSet := wsClients[userID]
-	wsMu.Unlock()
-	for client := range wsClientSet {
-		select {
-		case client.send <- payload:
-		default:
-		}
+// notifyUser is the Router-level entry point used by the sync handlers.
+func (r *Router) notifyUser(userID, payload string) {
+	if r.realtime != nil {
+		r.realtime.notify(userID, payload)
 	}
 }
 
@@ -136,6 +188,25 @@ func notifyUser(userID, payload string) {
 func (r *Router) handleWebSocket(w http.ResponseWriter, req *http.Request) {
 	userID := getUserID(req.Context())
 	deviceID := getDeviceID(req.Context())
+	token := getDeviceToken(req.Context())
+
+	client := &realtimeClient{
+		userID:   userID,
+		deviceID: deviceID,
+		send:     make(chan string, 20),
+		done:     make(chan struct{}),
+	}
+	if !r.realtime.register(client) {
+		writeError(w, "Too many realtime connections", http.StatusTooManyRequests)
+		return
+	}
+	// Unregister before signalling done: after this point notifyUser will
+	// not snapshot the client again. (send itself is never closed; see
+	// realtimeClient.)
+	defer func() {
+		r.realtime.unregister(client)
+		client.closeDone()
+	}()
 
 	upgrader := r.newWebSocketUpgrader()
 	conn, err := upgrader.Upgrade(w, req, nil)
@@ -146,33 +217,32 @@ func (r *Router) handleWebSocket(w http.ResponseWriter, req *http.Request) {
 	defer conn.Close()
 
 	log.Printf("WebSocket connected: user=%s device=%s", userID, deviceID)
+	defer log.Printf("WebSocket disconnected: user=%s device=%s", userID, deviceID)
 
-	client := &wsClient{
-		userID:   userID,
-		deviceID: deviceID,
-		conn:     conn,
-		send:     make(chan string, 20),
-	}
-	registerWS(userID, client)
-	defer unregisterWS(userID, client)
-	defer close(client.send)
-
-	// Writer loop for outgoing notifications + periodic server pings so idle
-	// connections are proactively probed rather than silently going stale.
-	// A `device_revoked` notification targeted at this device triggers an
-	// immediate graceful close so the revoked client stops syncing.
+	// Single writer goroutine: notifications, pings, pongs and the
+	// revocation close all funnel through here. Gorilla permits exactly
+	// one concurrent writer, so the read loop below must never write to
+	// conn directly — it enqueues "pong" on client.send instead.
+	writerDone := make(chan struct{})
 	go func() {
+		defer close(writerDone)
 		pingTicker := time.NewTicker(30 * time.Second)
 		defer pingTicker.Stop()
+		revalidateTicker := time.NewTicker(realtimeRevalidateInterval)
+		defer revalidateTicker.Stop()
+
+		write := func(msgType int, payload []byte) bool {
+			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			return conn.WriteMessage(msgType, payload) == nil
+		}
 
 		for {
 			select {
-			case msg, ok := <-client.send:
-				if !ok {
-					return
-				}
-				conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				if err := conn.WriteMessage(websocket.TextMessage, []byte(msg)); err != nil {
+			case <-client.done:
+				return
+			case msg := <-client.send:
+				if !write(websocket.TextMessage, []byte(msg)) {
+					conn.Close()
 					return
 				}
 				if isRevocationFor(msg, deviceID) {
@@ -185,9 +255,17 @@ func (r *Router) handleWebSocket(w http.ResponseWriter, req *http.Request) {
 					return
 				}
 			case <-pingTicker.C:
-				conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				if !write(websocket.PingMessage, nil) {
+					conn.Close()
 					return
+				}
+			case <-revalidateTicker.C:
+				if token != "" {
+					if _, err := r.authService.ValidateDeviceToken(token); err != nil {
+						log.Printf("WebSocket revalidation failed, closing: user=%s device=%s", userID, deviceID)
+						conn.Close()
+						return
+					}
 				}
 			}
 		}
@@ -209,62 +287,96 @@ func (r *Router) handleWebSocket(w http.ResponseWriter, req *http.Request) {
 			break
 		}
 
-		if messageType == websocket.TextMessage {
-			body := strings.TrimSpace(string(message))
-			if body == "ping" {
-				conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				_ = conn.WriteMessage(websocket.TextMessage, []byte("pong"))
+		if messageType == websocket.TextMessage &&
+			strings.TrimSpace(string(message)) == "ping" {
+			// Route through the writer goroutine (single-writer rule).
+			select {
+			case client.send <- "pong":
+			default:
 			}
 		}
 	}
 
-	log.Printf("WebSocket disconnected: user=%s device=%s", userID, deviceID)
+	// Closing conn unblocks a writer stuck in WriteMessage; done (closed by
+	// the deferred unregister) stops it selecting on send. Wait briefly so
+	// the goroutine does not outlive the handler.
+	conn.Close()
+	client.closeDone()
+	select {
+	case <-writerDone:
+	case <-time.After(2 * time.Second):
+	}
 }
 
 // handleSSE handles GET /realtime/sse
 func (r *Router) handleSSE(w http.ResponseWriter, req *http.Request) {
 	userID := getUserID(req.Context())
 	deviceID := getDeviceID(req.Context())
+	token := getDeviceToken(req.Context())
 
-	// Set SSE headers
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, "Streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	client := &realtimeClient{
+		userID:   userID,
+		deviceID: deviceID,
+		send:     make(chan string, 10),
+		done:     make(chan struct{}),
+	}
+	if !r.realtime.register(client) {
+		writeError(w, "Too many realtime connections", http.StatusTooManyRequests)
+		return
+	}
+	defer func() {
+		r.realtime.unregister(client)
+		client.closeDone()
+	}()
+
+	// Set SSE headers. No CORS header here: the router CORS middleware owns
+	// origin policy. X-Accel-Buffering tells nginx not to buffer the stream
+	// even if the proxy config forgets proxy_buffering off.
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	// No CORS header here: the router CORS middleware owns origin policy.
+	w.Header().Set("X-Accel-Buffering", "no")
 
 	log.Printf("SSE connected: user=%s device=%s", userID, deviceID)
+	defer log.Printf("SSE disconnected: user=%s device=%s", userID, deviceID)
 
-	// Send initial connection confirmation
+	// Send initial connection confirmation and flush it immediately — the
+	// client (and any proxy) must see headers + first event right away,
+	// not whenever the buffer happens to fill.
 	if _, err := w.Write([]byte("data: {\"type\":\"connected\"}\n\n")); err != nil {
 		log.Printf("Failed to write SSE message: %v", err)
 		return
 	}
-
-	// Flush to send the message immediately
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
-	}
-
-	ch := make(chan string, 10)
-	registerSSE(userID, ch)
-	defer unregisterSSE(userID, ch)
+	flusher.Flush()
 
 	// Keep connection alive with periodic pings (some proxies drop idle streams ~60–120s)
 	ticker := time.NewTicker(12 * time.Second)
 	defer ticker.Stop()
+	revalidateTicker := time.NewTicker(realtimeRevalidateInterval)
+	defer revalidateTicker.Stop()
 
 	for {
 		select {
 		case <-req.Context().Done():
-			log.Printf("SSE disconnected: user=%s device=%s", userID, deviceID)
 			return
-		case msg := <-ch:
+		case <-client.done:
+			return
+		case msg := <-client.send:
 			if _, err := fmt.Fprintf(w, "data: %s\n\n", msg); err != nil {
 				log.Printf("Failed to write SSE message: %v", err)
 				return
 			}
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
+			flusher.Flush()
+			if isRevocationFor(msg, deviceID) {
+				// The client has the event; close so it stops treating the
+				// stream (and its revoked token) as live.
+				return
 			}
 		case <-ticker.C:
 			// Comment line keeps some intermediaries from treating the stream as idle.
@@ -272,8 +384,13 @@ func (r *Router) handleSSE(w http.ResponseWriter, req *http.Request) {
 				log.Printf("Failed to write SSE ping: %v", err)
 				return
 			}
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
+			flusher.Flush()
+		case <-revalidateTicker.C:
+			if token != "" {
+				if _, err := r.authService.ValidateDeviceToken(token); err != nil {
+					log.Printf("SSE revalidation failed, closing: user=%s device=%s", userID, deviceID)
+					return
+				}
 			}
 		}
 	}

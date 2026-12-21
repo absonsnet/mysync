@@ -6,10 +6,10 @@ import (
 
 // User represents a user in the system
 type User struct {
-	ID            string    `json:"id" db:"id"`
-	Email         string    `json:"email,omitempty" db:"email"`
-	CreatedAt     time.Time `json:"created_at" db:"created_at"`
-	QuotaLimitMB  int64     `json:"quota_limit_mb" db:"quota_limit_mb"`
+	ID             string    `json:"id" db:"id"`
+	Email          string    `json:"email,omitempty" db:"email"`
+	CreatedAt      time.Time `json:"created_at" db:"created_at"`
+	QuotaLimitMB   int64     `json:"quota_limit_mb" db:"quota_limit_mb"`
 	QuotaUsedBytes int64     `json:"quota_used_bytes" db:"quota_used_bytes"`
 }
 
@@ -26,24 +26,24 @@ type Device struct {
 
 // TabCurrent represents the current state of tabs for a device
 type TabCurrent struct {
-	ID           string     `json:"id" db:"id"`
-	UserID       string     `json:"user_id" db:"user_id"`
-	DeviceID     string     `json:"device_id" db:"device_id"`
-	TabIDHash    string     `json:"tab_id_hash" db:"tab_id_hash"` // Hash of browser's internal tab ID
-	URL          string     `json:"url" db:"url"`
-	Title        string     `json:"title" db:"title"`
-	FaviconURL   string     `json:"favicon_url" db:"favicon_url"`
-	WindowID     int        `json:"window_id" db:"window_id"`
-	Pinned       bool       `json:"pinned" db:"pinned"`
-	Discarded    bool       `json:"discarded" db:"discarded"`
-	LastActiveAt time.Time  `json:"last_active_at" db:"last_active_at"`
-	UpdatedAt    time.Time  `json:"updated_at" db:"updated_at"`
-	Version      int64      `json:"version" db:"version"`
+	ID           string    `json:"id" db:"id"`
+	UserID       string    `json:"user_id" db:"user_id"`
+	DeviceID     string    `json:"device_id" db:"device_id"`
+	TabIDHash    string    `json:"tab_id_hash" db:"tab_id_hash"` // Hash of browser's internal tab ID
+	URL          string    `json:"url" db:"url"`
+	Title        string    `json:"title" db:"title"`
+	FaviconURL   string    `json:"favicon_url" db:"favicon_url"`
+	WindowID     int       `json:"window_id" db:"window_id"`
+	Pinned       bool      `json:"pinned" db:"pinned"`
+	Discarded    bool      `json:"discarded" db:"discarded"`
+	LastActiveAt time.Time `json:"last_active_at" db:"last_active_at"`
+	UpdatedAt    time.Time `json:"updated_at" db:"updated_at"`
+	Version      int64     `json:"version" db:"version"`
 }
 
 // TabHistory represents historical tab events (append-only)
 type TabHistory struct {
-	ID                string    `json:"id" db:"id"`
+	ID               string    `json:"id" db:"id"`
 	UserID           string    `json:"user_id" db:"user_id"`
 	DeviceID         string    `json:"device_id" db:"device_id"`
 	EventType        string    `json:"event_type" db:"event_type"` // create, update, close, history, conflict (not focus)
@@ -55,7 +55,7 @@ type TabHistory struct {
 	OccurredAt       time.Time `json:"occurred_at" db:"occurred_at"`
 	SizeBytes        int64     `json:"size_bytes" db:"size_bytes"` // Estimated storage size
 	// UpdateTriggers: browser onUpdated changeInfo keys, e.g. "status,url,title" (client-side).
-	UpdateTriggers   string    `json:"update_triggers,omitempty" db:"update_triggers"`
+	UpdateTriggers string `json:"update_triggers,omitempty" db:"update_triggers"`
 }
 
 // AuthToken represents authentication tokens for devices
@@ -63,7 +63,7 @@ type AuthToken struct {
 	ID        string    `json:"id" db:"id"`
 	UserID    string    `json:"user_id" db:"user_id"`
 	DeviceID  string    `json:"device_id,omitempty" db:"device_id"`
-	Type      string    `json:"type" db:"type"` // device, magic, pairing
+	Type      string    `json:"type" db:"type"`    // device, magic, pairing
 	TokenHash string    `json:"-" db:"token_hash"` // Never expose in JSON
 	ExpiresAt time.Time `json:"expires_at" db:"expires_at"`
 	CreatedAt time.Time `json:"created_at" db:"created_at"`
@@ -72,18 +72,18 @@ type AuthToken struct {
 
 // TabSnapshot represents a full snapshot of tabs for uploading/downloading
 type TabSnapshot struct {
-	DeviceID string    `json:"device_id"`
-	Browser  string    `json:"browser"`
-	DeviceName string  `json:"device_name,omitempty"`
-	Version  int64     `json:"version"`
-	Tabs     []TabInfo `json:"tabs"`
+	DeviceID   string    `json:"device_id"`
+	Browser    string    `json:"browser"`
+	DeviceName string    `json:"device_name,omitempty"`
+	Version    int64     `json:"version"`
+	Tabs       []TabInfo `json:"tabs"`
 }
 
 // TabInfo represents individual tab information for API transfers
 type TabInfo struct {
 	// TabIDHash is the stable id for this row in tabs_current; matches
 	// tab_correlation_id on events from the same browser tab (same tab id, any URL).
-	TabIDHash    string    `json:"tab_id_hash,omitempty"`
+	TabIDHash string `json:"tab_id_hash,omitempty"`
 	// TabID is the browser's tab id (e.g. chrome.tabs / browser.tabs). Required
 	// to disambiguate two tabs with the same URL in the same window; omit only
 	// in legacy clients (server will fall back with in-batch de-dupe).
@@ -99,16 +99,16 @@ type TabInfo struct {
 
 // TabEvent represents a tab change event
 type TabEvent struct {
-	EventType        string    `json:"event_type"` // create, update, close, focus, history
-	URL              string    `json:"url"`
-	Title            string    `json:"title"`
-	FaviconURL       string    `json:"favicon_url,omitempty"`
-	WindowID         int       `json:"window_id"`
-	TabCorrelationID string    `json:"tab_correlation_id"`
+	EventType        string `json:"event_type"` // create, update, close, focus, history
+	URL              string `json:"url"`
+	Title            string `json:"title"`
+	FaviconURL       string `json:"favicon_url,omitempty"`
+	WindowID         int    `json:"window_id"`
+	TabCorrelationID string `json:"tab_correlation_id"`
 	// ClientTabID is the browser’s tabs.Tab.id (optional, for server debug logs only).
-	ClientTabID      int       `json:"client_tab_id,omitempty"`
-	OccurredAt       time.Time `json:"occurred_at"`
-	UpdateTriggers   string    `json:"update_triggers,omitempty"`
+	ClientTabID    int       `json:"client_tab_id,omitempty"`
+	OccurredAt     time.Time `json:"occurred_at"`
+	UpdateTriggers string    `json:"update_triggers,omitempty"`
 }
 
 // QuotaStatus represents current quota usage
@@ -184,34 +184,34 @@ type BookmarkNode struct {
 
 // BookmarksResponse is the server bookmark tree + version.
 type BookmarksResponse struct {
-	Version int64            `json:"version"`
-	Nodes   []BookmarkNode   `json:"nodes"`
+	Version int64          `json:"version"`
+	Nodes   []BookmarkNode `json:"nodes"`
 }
 
 // BookmarksPutRequest replaces the entire tree when base_version matches.
 type BookmarksPutRequest struct {
-	BaseVersion *int64           `json:"base_version,omitempty"`
-	Nodes       []BookmarkNode  `json:"nodes"`
+	BaseVersion *int64         `json:"base_version,omitempty"`
+	Nodes       []BookmarkNode `json:"nodes"`
 }
 
 // BookmarksConflictResponse is returned with HTTP 409 for optimistic lock failure.
 type BookmarksConflictResponse struct {
-	Error         string           `json:"error"`
-	ServerVersion int64            `json:"server_version"`
-	BaseVersion   int64            `json:"base_version"`
-	Nodes         []BookmarkNode  `json:"nodes"`
-	Hint          string          `json:"hint,omitempty"`
+	Error         string         `json:"error"`
+	ServerVersion int64          `json:"server_version"`
+	BaseVersion   int64          `json:"base_version"`
+	Nodes         []BookmarkNode `json:"nodes"`
+	Hint          string         `json:"hint,omitempty"`
 }
 
 // HistoryVisit is an aggregated "visit" session derived from tab_history.
 type HistoryVisit struct {
-	DeviceID           string    `json:"device_id"`
-	URL                string    `json:"url"`
-	Title              string    `json:"title"`
-	FirstOccurredAt    time.Time `json:"first_occurred_at"`
-	LastOccurredAt     time.Time `json:"last_occurred_at"`
-	EventCount         int       `json:"event_count"`
-	TabCorrelationID   string    `json:"tab_correlation_id,omitempty"`
+	DeviceID         string    `json:"device_id"`
+	URL              string    `json:"url"`
+	Title            string    `json:"title"`
+	FirstOccurredAt  time.Time `json:"first_occurred_at"`
+	LastOccurredAt   time.Time `json:"last_occurred_at"`
+	EventCount       int       `json:"event_count"`
+	TabCorrelationID string    `json:"tab_correlation_id,omitempty"`
 }
 
 // VisitsResponse lists merged visits for the browsing-history UI.
@@ -282,10 +282,29 @@ type EventsRequest struct {
 	Events []TabEvent `json:"events"`
 }
 
-// EventsResponse represents tab events upload response
+// FailedEvent identifies one event from an upload batch that the server
+// did not apply. Index is the position in the request's events array, so
+// the client can keep exactly those events queued and drop the rest.
+// Retryable=false means resending the same event will never succeed
+// (unknown type, empty URL) and the client should drop it.
+type FailedEvent struct {
+	Index            int    `json:"index"`
+	EventType        string `json:"event_type"`
+	TabCorrelationID string `json:"tab_correlation_id,omitempty"`
+	Error            string `json:"error"`
+	Retryable        bool   `json:"retryable"`
+}
+
+// EventsResponse represents tab events upload response. Acknowledged is
+// true only when every event was applied or deliberately skipped
+// (restricted URL, dedupe, stale); if anything failed it is false and
+// FailedEvents says what, so older clients keep the whole queue for retry
+// instead of silently dropping events the server never stored.
 type EventsResponse struct {
-	Acknowledged     bool  `json:"acknowledged"`
-	AppliedCount     int   `json:"applied_count"`
-	ConflictsCreated int   `json:"conflicts_created"`
-	ServerVersion    int64 `json:"server_version"`
+	Acknowledged     bool          `json:"acknowledged"`
+	AppliedCount     int           `json:"applied_count"`
+	ConflictsCreated int           `json:"conflicts_created"`
+	ServerVersion    int64         `json:"server_version"`
+	FailedCount      int           `json:"failed_count"`
+	FailedEvents     []FailedEvent `json:"failed_events"`
 }

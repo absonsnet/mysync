@@ -156,6 +156,31 @@
     await this.storage.clearQueuedEvents();
   }
 
+  /**
+   * Remove the uploaded events the server acknowledged, keeping the ones
+   * it reported as retryable failures (by index into `uploaded`) plus
+   * anything queued or coalesced while the upload was in flight. Matching
+   * is by exact JSON so a coalesced replacement (same tab, newer title)
+   * is not mistaken for the uploaded copy and dropped.
+   */
+  async removeUploadedEvents(uploaded, keepIndexes) {
+    const keep = new Set(keepIndexes || []);
+    const remaining = [...(await this.storage.getQueuedEvents() || [])];
+    (uploaded || []).forEach((event, index) => {
+      if (keep.has(index)) {
+        return;
+      }
+      const fingerprint = JSON.stringify(event);
+      const at = remaining.findIndex((e) => JSON.stringify(e) === fingerprint);
+      if (at >= 0) {
+        remaining.splice(at, 1);
+      }
+    });
+    this.eventQueue = remaining;
+    await this.storage.setQueuedEvents(remaining);
+    return remaining.length;
+  }
+
   async storeTabEvent(event) {
     try {
       const storedEvents = await this.storage.getQueuedEvents() || [];

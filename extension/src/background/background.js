@@ -28,6 +28,10 @@ class BackgroundService {
     this._eventListenersBound = false;
     /** Coalesce reconnect attempts when many tab updates fire at once (ms). */
     this._realtimeNudgeMinGapMs = 4000;
+    /** Coalescing state for bookmark syncs triggered by alarm/realtime. */
+    this._bookmarkSyncTimer = null;
+    this._bookmarkSyncInFlight = null;
+    this._bookmarkSyncPending = false;
     this._lastRealtimeNudgeStartedAt = 0;
     const svc = this;
     if (typeof self !== 'undefined') {
@@ -80,6 +84,11 @@ class BackgroundService {
         } catch (e) {
           logger.warn('Initial browser history import failed:', e);
         }
+        // First bookmark sync on startup/pairing: runSync uploads only when
+        // dirty or never synced, and a never-synced push against a populated
+        // server goes through the 409 three-way merge, so a fresh install
+        // cannot clobber the existing tree.
+        this.queueBookmarkSync('init');
       })();
     } catch (error) {
       logger.error('Failed to initialize background service:', error);
@@ -389,17 +398,24 @@ class BackgroundService {
       this.startRealtimeListener();
       return;
     }
+    if (alarm.name === 'bookmarkSync') {
+      // Created by BookmarkManager.setupAlarm every 5 minutes; previously
+      // handled nowhere, so remote bookmark changes only arrived on manual
+      // sync. runSync honours bookmarkSyncEnabled and direction settings.
+      this.queueBookmarkSync('alarm');
+      return;
+    }
     if (alarm.name === 'serverHeartbeat') {
       await this.syncManager.runHeartbeat();
-      const sseWasOpen =
-        this.realtimeMode === 'sse' &&
-        this.realtimeSource &&
-        this.realtimeSource.readyState === EventSource.OPEN;
       this.dropStaleEventSourceIfNeeded();
       this.startRealtimeListener();
       const cfg = await this.storage.getConfig();
-      if (cfg.syncEnabled !== false && cfg.deviceToken) {
-        await this.syncManager.performSync({ full: !sseWasOpen });
+      // Heartbeat is a health/realtime check, not a sync trigger: only run
+      // a full sync when the user's chosen interval has actually elapsed
+      // (or never synced). Realtime notifications sync immediately; the
+      // periodicSync alarm and fast loop cover the interval itself.
+      if (cfg.syncEnabled !== false && cfg.deviceToken && await this.isSyncDue(cfg)) {
+        await this.syncManager.performSync({ full: true });
       }
       await this.updateIconBadge();
     }
@@ -419,11 +435,9 @@ class BackgroundService {
         case 'MANUAL_SYNC': {
           const config = await this.storage.getConfig();
           const result = {};
-          // Sync tabs if enabled
-          if (config.syncEnabled !== false) {
-            const tabResult = await this.syncManager.performSync({ full: true });
-            Object.assign(result, tabResult);
-          }
+          // Explicit manual sync runs even when automatic sync is disabled.
+          const tabResult = await this.syncManager.performSync({ full: true, manual: true });
+          Object.assign(result, tabResult);
           // Sync bookmarks if enabled
           if (config.bookmarkSyncEnabled !== false && this.bookmarkManager && this.bookmarkManager.hasBookmarksAPI()) {
             try {
@@ -458,7 +472,7 @@ class BackgroundService {
         }
 
         case 'REFRESH_FROM_SERVER': {
-          const result = await this.syncManager.performSync({ full: true });
+          const result = await this.syncManager.performSync({ full: true, manual: true });
           sendResponse({ success: true, result });
           break;
         }
@@ -518,14 +532,7 @@ class BackgroundService {
         }
 
         case 'REALTIME_NOTIFY': {
-          // Some realtime events (device_revoked targeted at us) demand a
-          // hard teardown before any further sync work happens. Route the
-          // payload through the dispatcher first, and only run a sync when
-          // the message is a routine change notification.
-          const handled = await this.handleRealtimePayload(message.payload);
-          if (!handled) {
-            await this.syncManager.performSync({ full: true });
-          }
+          await this.dispatchRealtimePayload(message.payload);
           sendResponse({ success: true });
           break;
         }
@@ -610,6 +617,7 @@ class BackgroundService {
 
     if (config.serverUrl && config.deviceToken) {
       await this.syncManager.performSync({ full: true });
+      this.queueBookmarkSync('config');
       // Import existing browser history after first pairing (non-blocking)
       void this.syncManager.importBrowserHistory().catch((e) =>
         logger.warn('Browser history import after config update failed:', e)
@@ -619,6 +627,101 @@ class BackgroundService {
     }
 
     await this.updateIconBadge();
+  }
+
+  /**
+   * True when the user's background-sync interval has elapsed since the
+   * last successful sync (or there has never been one).
+   */
+  async isSyncDue(config) {
+    const intervalMs =
+      typeof config.syncInterval === 'number' && config.syncInterval > 0
+        ? config.syncInterval
+        : 300000;
+    let last = this.syncManager.lastSyncTime
+      ? this.syncManager.lastSyncTime.getTime()
+      : 0;
+    if (!last) {
+      const st = await this.storage.getSyncState();
+      last = st && st.lastSyncTime ? new Date(st.lastSyncTime).getTime() : 0;
+    }
+    if (!last || Number.isNaN(last)) {
+      return true;
+    }
+    return Date.now() - last >= intervalMs;
+  }
+
+  /**
+   * Coalesced bookmark sync for alarm/realtime/config triggers: bursts
+   * collapse into one runSync, and a trigger arriving mid-sync schedules
+   * exactly one follow-up instead of being dropped or stacking.
+   */
+  queueBookmarkSync(reason) {
+    if (this._bookmarkSyncTimer) {
+      clearTimeout(this._bookmarkSyncTimer);
+    }
+    this._bookmarkSyncTimer = setTimeout(() => {
+      this._bookmarkSyncTimer = null;
+      void this.runBookmarkSyncCoalesced(reason);
+    }, 300);
+  }
+
+  async runBookmarkSyncCoalesced(reason) {
+    if (this._bookmarkSyncInFlight) {
+      this._bookmarkSyncPending = true;
+      return this._bookmarkSyncInFlight;
+    }
+    const run = (async () => {
+      try {
+        if (this.bookmarkManager && this.bookmarkManager.hasBookmarksAPI()) {
+          await this.bookmarkManager.runSync();
+        }
+      } catch (e) {
+        logger.warn('Bookmark sync (' + (reason || 'trigger') + ') failed:', e);
+      }
+    })();
+    this._bookmarkSyncInFlight = run;
+    try {
+      await run;
+    } finally {
+      this._bookmarkSyncInFlight = null;
+      if (this._bookmarkSyncPending) {
+        this._bookmarkSyncPending = false;
+        this.queueBookmarkSync('pending');
+      }
+    }
+  }
+
+  /**
+   * Route one realtime payload: revocation tears down pairing, bookmark
+   * changes pull bookmarks, purge/history-clear refresh everything, tab
+   * changes sync tabs. Automatic-sync settings are honoured by the
+   * performSync gate and by BookmarkManager.runSync itself.
+   */
+  async dispatchRealtimePayload(rawPayload) {
+    const handled = await this.handleRealtimePayload(rawPayload);
+    if (handled) {
+      return;
+    }
+    let type = '';
+    try {
+      const evt = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : rawPayload;
+      type = (evt && evt.type) || '';
+    } catch (e) {
+      type = '';
+    }
+    if (type === 'bookmark_change') {
+      this.queueBookmarkSync('realtime');
+      return;
+    }
+    if (type === 'data_purged') {
+      await this.syncManager.performSync({ full: true });
+      this.queueBookmarkSync('realtime-purge');
+      return;
+    }
+    if (type === 'connected' || rawPayload === 'pong') return;
+    // tab_change, history_cleared, unknown: tab/history sync.
+    await this.syncManager.performSync({ full: type === 'history_cleared' });
   }
 
   // handleRealtimePayload parses a server push payload and handles
@@ -866,10 +969,8 @@ class BackgroundService {
         source.onmessage = async (event) => {
           if (!event?.data) return;
           if (event.data.includes('"ping"')) return;
-          const handled = await this.handleRealtimePayload(event.data);
-          if (handled) return;
           try {
-            await this.syncManager.performSync();
+            await this.dispatchRealtimePayload(event.data);
           } catch (error) {
             logger.warn('Realtime sync failed:', error);
           }

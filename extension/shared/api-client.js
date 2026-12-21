@@ -113,6 +113,7 @@
         applied: out.appliedCount,
         conflicts: out.conflictsCreated,
         acknowledged: out.acknowledged,
+        failed: out.failedCount,
         serverVersion: out.serverVersion
       });
     }
@@ -483,11 +484,20 @@
         serverVersion: 0
       };
     }
+    const failedEvents = (raw.failed_events ?? raw.failedEvents ?? []).map((f) => ({
+      index: f.index,
+      eventType: f.event_type ?? f.eventType ?? '',
+      tabCorrelationId: f.tab_correlation_id ?? f.tabCorrelationId ?? '',
+      error: f.error || '',
+      retryable: f.retryable !== false
+    }));
     return {
       acknowledged: raw.acknowledged !== false,
       appliedCount: raw.applied_count ?? raw.appliedCount ?? 0,
       conflictsCreated: raw.conflicts_created ?? raw.conflictsCreated ?? 0,
-      serverVersion: raw.server_version ?? raw.serverVersion ?? 0
+      serverVersion: raw.server_version ?? raw.serverVersion ?? 0,
+      failedCount: raw.failed_count ?? raw.failedCount ?? failedEvents.length,
+      failedEvents
     };
   }
 

@@ -100,7 +100,7 @@ func (r *Router) revokeDevice(w http.ResponseWriter, req *http.Request) {
 	// device (or any of the user's other devices watching the device list)
 	// can react.  Revoked devices should drop their WS, flush state, and
 	// return the user to the setup screen.
-	notifyUser(userID, fmt.Sprintf(
+	r.notifyUser(userID, fmt.Sprintf(
 		`{"type":"device_revoked","device_id":%q}`, targetID,
 	))
 
@@ -147,6 +147,7 @@ func (r *Router) getHistory(w http.ResponseWriter, req *http.Request) {
 // clearHistory handles POST /history/clear
 func (r *Router) clearHistory(w http.ResponseWriter, req *http.Request) {
 	userID := getUserID(req.Context())
+	deviceID := getDeviceID(req.Context())
 
 	tx, err := r.db.Begin()
 	if err != nil {
@@ -156,7 +157,8 @@ func (r *Router) clearHistory(w http.ResponseWriter, req *http.Request) {
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.Exec(`DELETE FROM tab_history WHERE user_id = ?`, userID); err != nil {
+	_, err = tx.Exec(`DELETE FROM tab_history WHERE user_id = ?`, userID)
+	if err != nil {
 		log.Printf("Failed to clear history: %v", err)
 		writeError(w, "Database error", http.StatusInternalServerError)
 		return
@@ -174,6 +176,10 @@ func (r *Router) clearHistory(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// Notify even when the table was already empty: other devices may
+	// still be displaying a cached copy.
+	r.notifyUser(userID, fmt.Sprintf(
+		`{"type":"history_cleared","device_id":%q}`, deviceID))
 	writeJSON(w, map[string]string{"message": "History cleared"})
 }
 

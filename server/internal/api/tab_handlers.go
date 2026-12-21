@@ -153,7 +153,7 @@ func (r *Router) uploadSnapshot(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	notifyUser(userID, fmt.Sprintf("{\"type\":\"tab_change\",\"device_id\":\"%s\",\"version\":%d}", deviceID, serverVersion))
+	r.notifyUser(userID, fmt.Sprintf("{\"type\":\"tab_change\",\"device_id\":\"%s\",\"version\":%d}", deviceID, serverVersion))
 
 	response := &models.SnapshotResponse{
 		Acknowledged:  true,
@@ -162,6 +162,28 @@ func (r *Router) uploadSnapshot(w http.ResponseWriter, req *http.Request) {
 	}
 
 	writeJSON(w, response)
+}
+
+// maxEventClockSkew bounds how far in the future a client event timestamp
+// may be before it is clamped to server time. A device clock set ahead
+// would otherwise win every last-writer-wins comparison for hours and make
+// every later (correctly timestamped) event look stale.
+const maxEventClockSkew = 5 * time.Minute
+
+// normalizeEventTime fills a missing occurred_at and clamps implausible
+// future timestamps. Past timestamps are left alone: offline queues and
+// history backfill legitimately carry old times, and ordering between a
+// device's own events is judged against that device's own last event time
+// (tabs_current.last_active_at), not the server receipt time — so a client
+// clock running behind the server no longer freezes its tabs.
+func normalizeEventTime(event *models.TabEvent, now time.Time) {
+	if event.OccurredAt.IsZero() {
+		event.OccurredAt = now
+		return
+	}
+	if event.OccurredAt.After(now.Add(maxEventClockSkew)) {
+		event.OccurredAt = now
+	}
 }
 
 // uploadEvents handles POST /tabs/events
@@ -191,32 +213,45 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 	}
 	defer tx.Rollback()
 
-		appliedCount := 0
-		conflictsCreated := 0
-		serverVersion := int64(0)
-		deviceVersion := int64(0)
-		totalSizeBytes := int64(0)
+	appliedCount := 0
+	conflictsCreated := 0
+	serverVersion := int64(0)
+	deviceVersion := int64(0)
+	totalSizeBytes := int64(0)
+	// Per-event failures are reported, not swallowed: the client drops its
+	// queue on acknowledgement, so claiming success for an event we failed
+	// to store is silent data loss.
+	failed := []models.FailedEvent{}
+	fail := func(index int, event *models.TabEvent, msg string, retryable bool) {
+		failed = append(failed, models.FailedEvent{
+			Index:            index,
+			EventType:        event.EventType,
+			TabCorrelationID: event.TabCorrelationID,
+			Error:            msg,
+			Retryable:        retryable,
+		})
+	}
+	now := time.Now()
 
-	for _, event := range request.Events {
-		// Skip restricted URLs
+	for idx := range request.Events {
+		event := request.Events[idx]
+		// Skip restricted URLs (deliberate skip, not a failure)
 		if r.isRestrictedURL(event.URL) {
 			continue
 		}
+		normalizeEventTime(&event, now)
+		eventTime := event.OccurredAt
 
 		// Process event based on type
 		switch event.EventType {
 		case "history":
 			// Browser history API backfill: tab_history row only (no tabs_current).
 			if strings.TrimSpace(event.URL) == "" {
+				fail(idx, &event, "history event missing url", false)
 				continue
 			}
 			if event.TabCorrelationID == "" {
 				event.TabCorrelationID = "hist:" + r.generateTabIDHash(event.URL, event.WindowID)
-			}
-			eventTime := event.OccurredAt
-			if eventTime.IsZero() {
-				eventTime = time.Now()
-				event.OccurredAt = eventTime
 			}
 		case "create", "update", "focus":
 			// focus: same tabs_current merge rules as create/update, but no tab_history row
@@ -227,23 +262,22 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 				tabIDHash = r.generateTabIDHash(event.URL, event.WindowID)
 			}
 
-			eventTime := event.OccurredAt
-			if eventTime.IsZero() {
-				eventTime = time.Now()
-				event.OccurredAt = eventTime
-			}
-
 			existing, err := r.getCurrentTabByHash(tx, userID, deviceID, tabIDHash)
 			if err != nil {
 				log.Printf("Failed to load current tab: %v", err)
+				fail(idx, &event, "database error loading current tab", true)
+				continue
 			}
-			// Last-writer-wins by event timestamp.  If the current state is
-			// strictly newer than this incoming event we treat the event as
-			// stale — record a conflict history entry so the user can see
-			// what lost, but do NOT overwrite the fresher state. The old
-			// implementation always overwrote, which meant out-of-order
-			// deliveries silently clobbered newer data.
-			if existing != nil && existing.UpdatedAt.After(eventTime) {
+			// Last-writer-wins by the device's own event clock: compare
+			// against last_active_at (the occurred_at of the last event or
+			// snapshot that wrote this row), NOT updated_at (server receipt
+			// time). Comparing client time to server time meant a device
+			// whose clock ran behind the server had every event judged
+			// stale and its tabs froze. If the stored state is strictly
+			// newer than this event, record a conflict history entry so the
+			// user can see what lost, but do NOT overwrite the fresher state.
+			if existing != nil && !existing.LastActiveAt.IsZero() &&
+				existing.LastActiveAt.After(eventTime) {
 				// Same page (URL) as current row: treat as out-of-order/title-paint
 				// noise — do not record a conflict. Title-only changes while the URL
 				// is unchanged should not spam history (client also coalesces the queue).
@@ -254,6 +288,7 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 				conflictBytes := r.estimateEventSize(&event)
 				if err := r.insertStaleEventHistory(tx, userID, deviceID, &event); err != nil {
 					log.Printf("Failed to insert conflict history: %v", err)
+					fail(idx, &event, "database error recording conflict", true)
 				} else {
 					totalSizeBytes += conflictBytes
 				}
@@ -263,6 +298,7 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 			version, err := r.processTabCreateUpdate(tx, userID, deviceID, tabIDHash, &event)
 			if err != nil {
 				log.Printf("Failed to process tab event: %v", err)
+				fail(idx, &event, "database error applying event", true)
 				continue
 			}
 			if version > serverVersion {
@@ -275,13 +311,34 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 				continue
 			}
 		case "close":
+			tabIDHash := event.TabCorrelationID
+			if tabIDHash == "" {
+				tabIDHash = r.generateTabIDHash(event.URL, event.WindowID)
+			}
+			existing, err := r.getCurrentTabByHash(tx, userID, deviceID, tabIDHash)
+			if err != nil {
+				log.Printf("Failed to load current tab for close: %v", err)
+				fail(idx, &event, "database error loading current tab", true)
+				continue
+			}
+			if existing == nil {
+				continue // already gone; nothing to propagate
+			}
+			// A delayed close must not delete a tab that was reopened or
+			// navigated after the close was queued.
+			if !existing.LastActiveAt.IsZero() && existing.LastActiveAt.After(eventTime) {
+				conflictsCreated++
+				continue
+			}
 			version, err := r.getNextVersion(tx, userID)
 			if err != nil {
 				log.Printf("Failed to get next version: %v", err)
+				fail(idx, &event, "database error applying close", true)
 				continue
 			}
 			if err := r.processTabClose(tx, userID, deviceID, &event); err != nil {
 				log.Printf("Failed to process tab close: %v", err)
+				fail(idx, &event, "database error applying close", true)
 				continue
 			}
 			if version > serverVersion {
@@ -292,13 +349,16 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 			}
 		default:
 			log.Printf("unknown event_type %q, skipping event", event.EventType)
+			fail(idx, &event, "unknown event_type", false)
 			continue
 		}
 
-		// Add to history (drop near-identical "update" rows: same tab+url+type within 2s)
+		// Add to history (drop near-identical "update" rows: same tab+url+type within window)
 		record, err := r.shouldRecordTabHistory(tx, userID, deviceID, &event)
 		if err != nil {
 			log.Printf("shouldRecordTabHistory: %v", err)
+			fail(idx, &event, "database error checking history dedupe", true)
+			continue
 		}
 		if !record {
 			continue
@@ -315,22 +375,23 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 		}
 
 		historyEntry := &models.TabHistory{
-			ID:                uuid.New().String(),
-			UserID:            userID,
-			DeviceID:          deviceID,
-			EventType:         event.EventType,
-			URL:               event.URL,
-			Title:             title,
-			FaviconURL:        event.FaviconURL,
-			WindowID:          event.WindowID,
-			TabCorrelationID:  event.TabCorrelationID,
-			OccurredAt:        event.OccurredAt,
-			SizeBytes:         sizeBytes,
-			UpdateTriggers:    event.UpdateTriggers,
+			ID:               uuid.New().String(),
+			UserID:           userID,
+			DeviceID:         deviceID,
+			EventType:        event.EventType,
+			URL:              event.URL,
+			Title:            title,
+			FaviconURL:       event.FaviconURL,
+			WindowID:         event.WindowID,
+			TabCorrelationID: event.TabCorrelationID,
+			OccurredAt:       event.OccurredAt,
+			SizeBytes:        sizeBytes,
+			UpdateTriggers:   event.UpdateTriggers,
 		}
 
 		if err := r.insertTabHistory(tx, historyEntry); err != nil {
 			log.Printf("Failed to insert tab history: %v", err)
+			fail(idx, &event, "database error recording history", true)
 			continue
 		}
 		totalSizeBytes += sizeBytes
@@ -338,8 +399,8 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 		appliedCount++
 	}
 
-	log.Printf("POST /tabs/events user=%s device=%s events_in=%d applied=%d conflicts=%d",
-		userID, deviceID, len(request.Events), appliedCount, conflictsCreated)
+	log.Printf("POST /tabs/events user=%s device=%s events_in=%d applied=%d conflicts=%d failed=%d",
+		userID, deviceID, len(request.Events), appliedCount, conflictsCreated, len(failed))
 
 	// Update user quota usage
 	if err := r.updateQuotaUsage(tx, userID, totalSizeBytes); err != nil {
@@ -376,14 +437,18 @@ func (r *Router) uploadEvents(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	notifyUser(userID, fmt.Sprintf("{\"type\":\"tab_change\",\"device_id\":\"%s\"}", deviceID))
+	if appliedCount > 0 || conflictsCreated > 0 || serverVersion > 0 {
+		r.notifyUser(userID, fmt.Sprintf("{\"type\":\"tab_change\",\"device_id\":\"%s\",\"version\":%d}", deviceID, serverVersion))
+	}
 
-		response := &models.EventsResponse{
-			Acknowledged:     true,
-			AppliedCount:     appliedCount,
-			ConflictsCreated: conflictsCreated,
-			ServerVersion:    serverVersion,
-		}
+	response := &models.EventsResponse{
+		Acknowledged:     len(failed) == 0,
+		AppliedCount:     appliedCount,
+		ConflictsCreated: conflictsCreated,
+		ServerVersion:    serverVersion,
+		FailedCount:      len(failed),
+		FailedEvents:     failed,
+	}
 
 	writeJSON(w, response)
 }
@@ -526,12 +591,12 @@ func (r *Router) processTabCreateUpdate(tx *sql.Tx, userID, deviceID, tabIDHash 
 	query := `INSERT OR REPLACE INTO tabs_current 
 		(id, user_id, device_id, tab_id_hash, url, title, favicon_url, window_id, pinned, discarded, last_active_at, updated_at, version)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	
+
 	version, err := r.getNextVersion(tx, userID)
 	if err != nil {
 		return 0, err
 	}
-	
+
 	_, err = tx.Exec(query, uuid.New().String(), userID, deviceID, tabIDHash, event.URL, event.Title,
 		event.FaviconURL, event.WindowID, false, false, event.OccurredAt, time.Now(), version)
 	return version, err
@@ -616,22 +681,22 @@ func (r *Router) shouldRecordHistoryBackfill(tx *sql.Tx, userID, deviceID string
 	// account within 30s (by any device), skip the duplicate.  This handles
 	// the common case where Chrome Sync already unified browser history
 	// across two PCs and both extensions upload the same visits.
-	var lastAt time.Time
+	// Suppress only a near-duplicate in time, in either direction. The old
+	// check compared against the LATEST row for the URL with no lower
+	// bound, so once a URL had any recent row every older visit had a
+	// negative diff, counted as "within 30s", and could never backfill.
+	var found int
 	err := tx.QueryRow(`
-		SELECT occurred_at FROM tab_history
+		SELECT COUNT(*) FROM tab_history
 		WHERE user_id = ? AND url = ? AND event_type IN ('history', 'create', 'update')
-		ORDER BY occurred_at DESC LIMIT 1
-	`, userID, u).Scan(&lastAt)
-	if err == sql.ErrNoRows {
-		return true, nil
-	}
+		  AND occurred_at > ? AND occurred_at < ?
+	`, userID, u,
+		event.OccurredAt.Add(-30*time.Second),
+		event.OccurredAt.Add(30*time.Second)).Scan(&found)
 	if err != nil {
 		return false, err
 	}
-	if !lastAt.IsZero() && event.OccurredAt.Sub(lastAt) < 30*time.Second {
-		return false, nil
-	}
-	return true, nil
+	return found == 0, nil
 }
 
 // shouldRecordTabHistory returns false when the same tab (correlation id) just got
@@ -648,30 +713,22 @@ func (r *Router) shouldRecordTabHistory(tx *sql.Tx, userID, deviceID string, eve
 	if cid == "" {
 		return true, nil
 	}
-	var lastAt time.Time
-	var lastURL, lastType string
+	// Same both-directions window as the backfill dedupe: an event older
+	// than the latest row by more than the window is a distinct visit,
+	// not a duplicate of it.
+	var found int
 	err := tx.QueryRow(`
-		SELECT occurred_at, url, event_type FROM tab_history
+		SELECT COUNT(*) FROM tab_history
 		WHERE user_id = ? AND device_id = ? AND tab_correlation_id = ?
-		ORDER BY occurred_at DESC LIMIT 1
-	`, userID, deviceID, cid).Scan(&lastAt, &lastURL, &lastType)
-	if err == sql.ErrNoRows {
-		return true, nil
-	}
+		  AND url = ? AND event_type = ?
+		  AND occurred_at > ? AND occurred_at < ?
+	`, userID, deviceID, cid, event.URL, event.EventType,
+		event.OccurredAt.Add(-tabHistoryDedupeWindow),
+		event.OccurredAt.Add(tabHistoryDedupeWindow)).Scan(&found)
 	if err != nil {
 		return false, err
 	}
-	if strings.TrimSpace(lastURL) != strings.TrimSpace(event.URL) {
-		return true, nil
-	}
-	if lastType != event.EventType {
-		return true, nil
-	}
-	// Suppress near-duplicate: keep first row, skip if next arrives within the window
-	if !lastAt.IsZero() && event.OccurredAt.Sub(lastAt) < tabHistoryDedupeWindow {
-		return false, nil
-	}
-	return true, nil
+	return found == 0, nil
 }
 
 func (r *Router) updateQuotaUsage(tx *sql.Tx, userID string, additionalBytes int64) error {
@@ -749,17 +806,17 @@ func (r *Router) getCurrentTabsForUser(userID string, sinceVersion int64) ([]mod
 		SELECT d.id, d.browser, d.device_name, COALESCE(dv.version, 0) as version
 		FROM devices d
 		LEFT JOIN device_versions dv ON d.id = dv.device_id
-		WHERE d.user_id = ? AND COALESCE(dv.version, 0) > ? AND d.revoked_at IS NULL
+		WHERE d.user_id = ? AND (? = 0 OR COALESCE(dv.version, 0) > ?) AND d.revoked_at IS NULL
 		ORDER BY COALESCE(dv.version, 0) DESC
 	`
 
-	rows, err := r.db.Query(query, userID, sinceVersion)
+	rows, err := r.db.Query(query, userID, sinceVersion, sinceVersion)
 	if err != nil {
 		return nil, err
 	}
 	type devRow struct {
 		id, browser, name string
-		ver                 int64
+		ver               int64
 	}
 	var pending []devRow
 	for rows.Next() {
