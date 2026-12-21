@@ -1,0 +1,108 @@
+name: Server Release
+
+# Server train only: pushing server-vX.Y.Z tests and builds the server,
+# publishes a GitHub Release, then triggers the production deploy webhook.
+# It never publishes the extension. The tag prefix is routing only; the
+# version itself is plain X.Y.Z. See docs/RELEASING.md.
+on:
+  push:
+    tags: ['server-v*.*.*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: server-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Test and build server
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - name: Resolve server version from tag
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#server-v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Server version: v${version}"
+      - name: Tests
+        run: make test
+      - name: Build server binaries
+        run: |
+          make server-all
+          cd dist && sha256sum mysync-server-* > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-binaries
+          path: dist/
+          retention-days: 7
+
+  github-release:
+    name: GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-binaries
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Server v${{ needs.build.outputs.version }}
+          files: dist/*
+          generate_release_notes: true
+
+  deploy:
+    name: Deploy to production
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      DEPLOY_WEBHOOK_SECRET: ${{ secrets.DEPLOY_WEBHOOK_SECRET }}
+      DEPLOY_WEBHOOK_URL: https://mysync.absons.net/deploy
+    steps:
+      - name: Trigger deploy webhook (HMAC-signed)
+        run: |
+          set -euo pipefail
+          if [ -z "${DEPLOY_WEBHOOK_SECRET:-}" ]; then
+            echo "Missing secret: DEPLOY_WEBHOOK_SECRET"; exit 1
+          fi
+          payload="{\"ref\":\"refs/tags/${GITHUB_REF_NAME}\"}"
+          signature="sha256=$(printf '%s' "$payload" \
+            | openssl dgst -sha256 -hmac "$DEPLOY_WEBHOOK_SECRET" \
+            | awk '{print $NF}')"
+          curl -sf --max-time 600 -X POST "$DEPLOY_WEBHOOK_URL" \
+            -H 'Content-Type: application/json' \
+            -H "X-Hub-Signature-256: ${signature}" \
+            -d "$payload"
+          echo
+      - name: Verify production healthz
+        run: |
+          set -euo pipefail
+          expected_commit="$(echo "$GITHUB_SHA" | cut -c1-7)"
+          for i in $(seq 1 30); do
+            healthz="$(curl -sf --max-time 15 https://mysync.absons.net/healthz || true)"
+            echo "healthz: ${healthz:-<unreachable>}"
+            if echo "$healthz" | grep -q "\"version\":\"v${VERSION} (${expected_commit})\""; then
+              echo "Production is running server v${VERSION} (${expected_commit})"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Production did not report v${VERSION} (${expected_commit}) in time"
+          exit 1
