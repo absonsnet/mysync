@@ -24,7 +24,7 @@ const lastSeenThrottleInterval = 5 * time.Second
 
 // Service handles authentication operations
 type Service struct {
-	db   *storage.DB
+	db     *storage.DB
 	config *config.Config
 
 	// lastSeenAt maps deviceID -> time of the last successful last_seen
@@ -73,7 +73,7 @@ func (s *Service) GenerateMagicLink(email, deviceName string) (string, error) {
 		CreatedAt: time.Now(),
 	}
 
-	if err := s.storeMagicToken(authToken); err != nil {
+	if err := s.storeAuthTokenReplacingPrior(authToken); err != nil {
 		return "", fmt.Errorf("failed to store magic token: %w", err)
 	}
 
@@ -124,10 +124,10 @@ func (s *Service) GenerateInviteToken(email string, ttl time.Duration) (string, 
 		CreatedAt: time.Now(),
 	}
 
-	query := `INSERT INTO auth_tokens (id, user_id, device_id, type, token_hash, expires_at, created_at, revoked)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-	if _, err := s.db.Exec(query, authToken.ID, authToken.UserID, nil, authToken.Type,
-		authToken.TokenHash, authToken.ExpiresAt, authToken.CreatedAt, authToken.Revoked); err != nil {
+	// Minting a fresh invite (including the first-boot bootstrap invite on
+	// every restart) revokes any prior unused invite for this user, so old
+	// log lines / copies stop being valid credentials.
+	if err := s.storeAuthTokenReplacingPrior(authToken); err != nil {
 		return "", fmt.Errorf("failed to store invite token: %w", err)
 	}
 
@@ -138,91 +138,30 @@ func (s *Service) GenerateInviteToken(email string, ttl time.Duration) (string, 
 // Behaves the same as ActivateDevice / RegisterDeviceWithPairing but from a
 // different token source.
 func (s *Service) ActivateWithInvite(token, deviceName, browser string) (*models.ActivateResponse, error) {
-	tokenHash := hashToken(token)
-
-	query := `SELECT id, user_id, type, token_hash, expires_at, created_at, revoked
-		FROM auth_tokens
-		WHERE token_hash = ? AND type = 'invite' AND expires_at > ? AND revoked = FALSE`
-	var authToken models.AuthToken
-	err := s.db.QueryRow(query, tokenHash, time.Now()).Scan(
-		&authToken.ID, &authToken.UserID, &authToken.Type, &authToken.TokenHash,
-		&authToken.ExpiresAt, &authToken.CreatedAt, &authToken.Revoked,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("invalid or expired invite token: %w", err)
-	}
-
-	device := &models.Device{
-		ID:         uuid.New().String(),
-		UserID:     authToken.UserID,
-		Browser:    browser,
-		DeviceName: deviceName,
-		CreatedAt:  time.Now(),
-		LastSeenAt: time.Now(),
-	}
-	if err := s.createDevice(device); err != nil {
-		return nil, fmt.Errorf("failed to create device: %w", err)
-	}
-
-	deviceToken, expiresAt, err := s.generateDeviceToken(authToken.UserID, device.ID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate device token: %w", err)
-	}
-
-	deviceAuthToken := &models.AuthToken{
-		ID:        uuid.New().String(),
-		UserID:    authToken.UserID,
-		DeviceID:  device.ID,
-		Type:      "device",
-		TokenHash: hashToken(deviceToken),
-		ExpiresAt: expiresAt,
-		CreatedAt: time.Now(),
-	}
-	if err := s.storeDeviceToken(deviceAuthToken); err != nil {
-		return nil, fmt.Errorf("failed to store device token: %w", err)
-	}
-
-	// Invite tokens are single-use by design — consume it immediately.
-	if err := s.revokeMagicToken(authToken.ID); err != nil {
-		return nil, fmt.Errorf("failed to consume invite token: %w", err)
-	}
-
-	email, _ := s.getUserEmail(authToken.UserID)
-
-	return &models.ActivateResponse{
-		DeviceToken: deviceToken,
-		UserID:      authToken.UserID,
-		DeviceID:    device.ID,
-		Email:       email,
-		ExpiresAt:   expiresAt,
-	}, nil
+	return s.consumeTokenAndCreateDevice(token, "invite", deviceName, browser)
 }
 
-// GeneratePairingCode creates a short-lived pairing code for device registration.
-func (s *Service) GeneratePairingCode(email string) (string, error) {
-	// Generate numeric code
+// GeneratePairingCode creates a short-lived pairing code for the given
+// (already authenticated) user. The caller must have proven control of an
+// existing device for this user; codes are never minted for a bare email
+// address. Minting revokes any prior unused pairing code for the user so
+// only the newest code can be redeemed.
+func (s *Service) GeneratePairingCode(userID string) (string, error) {
 	code, err := generateNumericCode(6)
 	if err != nil {
 		return "", fmt.Errorf("failed to generate pairing code: %w", err)
 	}
 
-	// Create or get user
-	user, err := s.createOrGetUser(email)
-	if err != nil {
-		return "", fmt.Errorf("failed to create/get user: %w", err)
-	}
-
-	tokenHash := hashToken(code)
 	authToken := &models.AuthToken{
 		ID:        uuid.New().String(),
-		UserID:    user.ID,
+		UserID:    userID,
 		Type:      "pairing",
-		TokenHash: tokenHash,
+		TokenHash: hashToken(code),
 		ExpiresAt: time.Now().Add(15 * time.Minute),
 		CreatedAt: time.Now(),
 	}
 
-	if err := s.storePairingToken(authToken); err != nil {
+	if err := s.storeAuthTokenReplacingPrior(authToken); err != nil {
 		return "", fmt.Errorf("failed to store pairing token: %w", err)
 	}
 
@@ -231,124 +170,126 @@ func (s *Service) GeneratePairingCode(email string) (string, error) {
 
 // ActivateDevice activates a device using a magic link token
 func (s *Service) ActivateDevice(token, deviceName, browser string) (*models.ActivateResponse, error) {
-	tokenHash := hashToken(token)
+	return s.consumeTokenAndCreateDevice(token, "magic", deviceName, browser)
+}
 
-	// Find and validate magic token
-	authToken, err := s.getMagicToken(tokenHash)
+// RegisterDeviceWithPairing registers a device using a pairing code.
+func (s *Service) RegisterDeviceWithPairing(code, deviceName, browser string) (*models.ActivateResponse, error) {
+	return s.consumeTokenAndCreateDevice(code, "pairing", deviceName, browser)
+}
+
+// consumeTokenAndCreateDevice atomically consumes a single-use auth token
+// (magic / invite / pairing) and creates the device it authorises, all in
+// one transaction. Consumption is a conditional UPDATE ... WHERE
+// revoked = FALSE with a rows-affected check, so two concurrent redemptions
+// of the same token cannot both succeed, and a failure part-way through
+// leaves neither an orphan device nor a half-consumed token.
+func (s *Service) consumeTokenAndCreateDevice(token, tokenType, deviceName, browser string) (*models.ActivateResponse, error) {
+	tokenHash := hashToken(token)
+	now := time.Now()
+
+	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, fmt.Errorf("invalid or expired token: %w", err)
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var tokenID, userID string
+	err = tx.QueryRow(
+		`SELECT id, user_id FROM auth_tokens
+		 WHERE token_hash = ? AND type = ? AND expires_at > ? AND revoked = FALSE`,
+		tokenHash, tokenType, now,
+	).Scan(&tokenID, &userID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid or expired %s token: %w", tokenType, err)
 	}
 
-	// Create device
+	res, err := tx.Exec(
+		`UPDATE auth_tokens SET revoked = TRUE
+		 WHERE id = ? AND revoked = FALSE AND expires_at > ?`,
+		tokenID, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if rows, _ := res.RowsAffected(); rows != 1 {
+		return nil, fmt.Errorf("invalid or expired %s token: already consumed", tokenType)
+	}
+
 	device := &models.Device{
 		ID:         uuid.New().String(),
-		UserID:     authToken.UserID,
+		UserID:     userID,
 		Browser:    browser,
 		DeviceName: deviceName,
-		CreatedAt:  time.Now(),
-		LastSeenAt: time.Now(),
+		CreatedAt:  now,
+		LastSeenAt: now,
 	}
-
-	if err := s.createDevice(device); err != nil {
+	if _, err := tx.Exec(
+		`INSERT INTO devices (id, user_id, browser, device_name, created_at, last_seen_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		device.ID, device.UserID, device.Browser, device.DeviceName, device.CreatedAt, device.LastSeenAt,
+	); err != nil {
 		return nil, fmt.Errorf("failed to create device: %w", err)
 	}
+	if _, err := tx.Exec(
+		`INSERT INTO device_versions (device_id, user_id, version) VALUES (?, ?, 0)`,
+		device.ID, device.UserID,
+	); err != nil {
+		return nil, fmt.Errorf("failed to create device version: %w", err)
+	}
 
-	// Generate device token (JWT)
-	deviceToken, expiresAt, err := s.generateDeviceToken(authToken.UserID, device.ID)
+	deviceToken, expiresAt, err := s.generateDeviceToken(userID, device.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate device token: %w", err)
 	}
-
-	// Store device token hash for revocation
-	deviceTokenHash := hashToken(deviceToken)
-	deviceAuthToken := &models.AuthToken{
-		ID:        uuid.New().String(),
-		UserID:    authToken.UserID,
-		DeviceID:  device.ID,
-		Type:      "device",
-		TokenHash: deviceTokenHash,
-		ExpiresAt: expiresAt,
-		CreatedAt: time.Now(),
-	}
-
-	if err := s.storeDeviceToken(deviceAuthToken); err != nil {
+	if _, err := tx.Exec(
+		`INSERT INTO auth_tokens (id, user_id, device_id, type, token_hash, expires_at, created_at, revoked)
+		 VALUES (?, ?, ?, 'device', ?, ?, ?, FALSE)`,
+		uuid.New().String(), userID, device.ID, hashToken(deviceToken), expiresAt, now,
+	); err != nil {
 		return nil, fmt.Errorf("failed to store device token: %w", err)
 	}
 
-	// Revoke magic token
-	if err := s.revokeMagicToken(authToken.ID); err != nil {
-		return nil, fmt.Errorf("failed to revoke magic token: %w", err)
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 
-	email, _ := s.getUserEmail(authToken.UserID)
-
+	email, _ := s.getUserEmail(userID)
 	return &models.ActivateResponse{
 		DeviceToken: deviceToken,
-		UserID:      authToken.UserID,
+		UserID:      userID,
 		DeviceID:    device.ID,
 		Email:       email,
 		ExpiresAt:   expiresAt,
 	}, nil
 }
 
-// RegisterDeviceWithPairing registers a device using a pairing code.
-func (s *Service) RegisterDeviceWithPairing(code, deviceName, browser string) (*models.ActivateResponse, error) {
-	tokenHash := hashToken(code)
-	authToken, err := s.getPairingToken(tokenHash)
+// storeAuthTokenReplacingPrior stores a single-use token after revoking any
+// prior unused token of the same type for the same user, in one
+// transaction. At most one magic link / invite / pairing code per user is
+// live at a time.
+func (s *Service) storeAuthTokenReplacingPrior(token *models.AuthToken) error {
+	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, fmt.Errorf("invalid or expired pairing code: %w", err)
+		return err
 	}
+	defer tx.Rollback()
 
-	// Create device
-	device := &models.Device{
-		ID:         uuid.New().String(),
-		UserID:     authToken.UserID,
-		Browser:    browser,
-		DeviceName: deviceName,
-		CreatedAt:  time.Now(),
-		LastSeenAt: time.Now(),
+	if _, err := tx.Exec(
+		`UPDATE auth_tokens SET revoked = TRUE
+		 WHERE user_id = ? AND type = ? AND revoked = FALSE`,
+		token.UserID, token.Type,
+	); err != nil {
+		return err
 	}
-
-	if err := s.createDevice(device); err != nil {
-		return nil, fmt.Errorf("failed to create device: %w", err)
+	if _, err := tx.Exec(
+		`INSERT INTO auth_tokens (id, user_id, device_id, type, token_hash, expires_at, created_at, revoked)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		token.ID, token.UserID, nil, token.Type, token.TokenHash, token.ExpiresAt, token.CreatedAt, token.Revoked,
+	); err != nil {
+		return err
 	}
-
-	// Generate device token (JWT)
-	deviceToken, expiresAt, err := s.generateDeviceToken(authToken.UserID, device.ID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate device token: %w", err)
-	}
-
-	// Store device token hash for revocation
-	deviceTokenHash := hashToken(deviceToken)
-	deviceAuthToken := &models.AuthToken{
-		ID:        uuid.New().String(),
-		UserID:    authToken.UserID,
-		DeviceID:  device.ID,
-		Type:      "device",
-		TokenHash: deviceTokenHash,
-		ExpiresAt: expiresAt,
-		CreatedAt: time.Now(),
-	}
-
-	if err := s.storeDeviceToken(deviceAuthToken); err != nil {
-		return nil, fmt.Errorf("failed to store device token: %w", err)
-	}
-
-	// Revoke pairing token
-	if err := s.revokeMagicToken(authToken.ID); err != nil {
-		return nil, fmt.Errorf("failed to revoke pairing token: %w", err)
-	}
-
-	email, _ := s.getUserEmail(authToken.UserID)
-
-	return &models.ActivateResponse{
-		DeviceToken: deviceToken,
-		UserID:      authToken.UserID,
-		DeviceID:    device.ID,
-		Email:       email,
-		ExpiresAt:   expiresAt,
-	}, nil
+	return tx.Commit()
 }
 
 // DevLogin creates a device and returns a device token without magic link.
@@ -565,6 +506,12 @@ func hashToken(token string) string {
 	return hex.EncodeToString(hash[:])
 }
 
+// UserEmail returns the email for a user ID (exported for handlers that
+// need to bind a request to the authenticated account).
+func (s *Service) UserEmail(userID string) (string, error) {
+	return s.getUserEmail(userID)
+}
+
 // getUserEmail looks up the email for a user by their ID.
 func (s *Service) getUserEmail(userID string) (string, error) {
 	var email string
@@ -575,89 +522,40 @@ func (s *Service) getUserEmail(userID string) (string, error) {
 	return email, nil
 }
 
+// createOrGetUser returns the user for an email, creating it on first use.
+// The email is normalised (trimmed, lower-cased) here so every path —
+// magic link, invite CLI, bootstrap, dev login — agrees on identity:
+// Admin@Example.com and admin@example.com are the same account.
+// INSERT OR IGNORE + re-select makes concurrent first-use requests safe:
+// the loser of the race reads back the winner's row instead of failing on
+// the unique-email constraint.
 func (s *Service) createOrGetUser(email string) (*models.User, error) {
-	// Try to get existing user
-	query := `SELECT id, email, created_at, quota_limit_mb, quota_used_bytes FROM users WHERE email = ?`
+	email = strings.ToLower(strings.TrimSpace(email))
+
+	if _, err := s.db.Exec(
+		`INSERT OR IGNORE INTO users (id, email, created_at, quota_limit_mb, quota_used_bytes)
+		 VALUES (?, ?, ?, ?, 0)`,
+		uuid.New().String(), email, time.Now(), s.config.QuotaLimitMB,
+	); err != nil {
+		return nil, err
+	}
+
 	var user models.User
-	err := s.db.QueryRow(query, email).Scan(&user.ID, &user.Email, &user.CreatedAt, &user.QuotaLimitMB, &user.QuotaUsedBytes)
-	
-	if err == nil {
-		return &user, nil
-	}
-	
-	if err != sql.ErrNoRows {
-		return nil, err
-	}
-
-	// Create new user
-	user = models.User{
-		ID:            uuid.New().String(),
-		Email:         email,
-		CreatedAt:     time.Now(),
-		QuotaLimitMB:  s.config.QuotaLimitMB,
-		QuotaUsedBytes: 0,
-	}
-
-	query = `INSERT INTO users (id, email, created_at, quota_limit_mb, quota_used_bytes) VALUES (?, ?, ?, ?, ?)`
-	_, err = s.db.Exec(query, user.ID, user.Email, user.CreatedAt, user.QuotaLimitMB, user.QuotaUsedBytes)
+	err := s.db.QueryRow(
+		`SELECT id, email, created_at, quota_limit_mb, quota_used_bytes FROM users WHERE email = ?`,
+		email,
+	).Scan(&user.ID, &user.Email, &user.CreatedAt, &user.QuotaLimitMB, &user.QuotaUsedBytes)
 	if err != nil {
 		return nil, err
 	}
 
-	_, err = s.db.Exec(`INSERT INTO user_versions (user_id, version) VALUES (?, 0)`, user.ID)
-	if err != nil {
+	if _, err := s.db.Exec(
+		`INSERT OR IGNORE INTO user_versions (user_id, version) VALUES (?, 0)`, user.ID,
+	); err != nil {
 		return nil, err
 	}
 
 	return &user, nil
-}
-
-func (s *Service) storeMagicToken(token *models.AuthToken) error {
-	query := `INSERT INTO auth_tokens (id, user_id, device_id, type, token_hash, expires_at, created_at, revoked) 
-			  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.Exec(query, token.ID, token.UserID, nil, token.Type, token.TokenHash, token.ExpiresAt, token.CreatedAt, token.Revoked)
-	return err
-}
-
-func (s *Service) storePairingToken(token *models.AuthToken) error {
-	query := `INSERT INTO auth_tokens (id, user_id, device_id, type, token_hash, expires_at, created_at, revoked) 
-			  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-	_, err := s.db.Exec(query, token.ID, token.UserID, nil, token.Type, token.TokenHash, token.ExpiresAt, token.CreatedAt, token.Revoked)
-	return err
-}
-
-func (s *Service) getMagicToken(tokenHash string) (*models.AuthToken, error) {
-	query := `SELECT id, user_id, type, token_hash, expires_at, created_at, revoked 
-			  FROM auth_tokens 
-			  WHERE token_hash = ? AND type = 'magic' AND expires_at > ? AND revoked = FALSE`
-	
-	var token models.AuthToken
-	err := s.db.QueryRow(query, tokenHash, time.Now()).Scan(
-		&token.ID, &token.UserID, &token.Type, &token.TokenHash, &token.ExpiresAt, &token.CreatedAt, &token.Revoked,
-	)
-	
-	if err != nil {
-		return nil, err
-	}
-	
-	return &token, nil
-}
-
-func (s *Service) getPairingToken(tokenHash string) (*models.AuthToken, error) {
-	query := `SELECT id, user_id, type, token_hash, expires_at, created_at, revoked 
-			  FROM auth_tokens 
-			  WHERE token_hash = ? AND type = 'pairing' AND expires_at > ? AND revoked = FALSE`
-	
-	var token models.AuthToken
-	err := s.db.QueryRow(query, tokenHash, time.Now()).Scan(
-		&token.ID, &token.UserID, &token.Type, &token.TokenHash, &token.ExpiresAt, &token.CreatedAt, &token.Revoked,
-	)
-	
-	if err != nil {
-		return nil, err
-	}
-	
-	return &token, nil
 }
 
 func (s *Service) createDevice(device *models.Device) error {
@@ -699,12 +597,6 @@ func (s *Service) storeDeviceToken(token *models.AuthToken) error {
 	query := `INSERT INTO auth_tokens (id, user_id, device_id, type, token_hash, expires_at, created_at, revoked) 
 			  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := s.db.Exec(query, token.ID, token.UserID, token.DeviceID, token.Type, token.TokenHash, token.ExpiresAt, token.CreatedAt, token.Revoked)
-	return err
-}
-
-func (s *Service) revokeMagicToken(tokenID string) error {
-	query := `UPDATE auth_tokens SET revoked = TRUE WHERE id = ?`
-	_, err := s.db.Exec(query, tokenID)
 	return err
 }
 

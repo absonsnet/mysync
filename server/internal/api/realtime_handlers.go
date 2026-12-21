@@ -185,7 +185,7 @@ func (r *Router) handleWebSocket(w http.ResponseWriter, req *http.Request) {
 					return
 				}
 			case <-pingTicker.C:
-				conn.SetWriteDeadline(time.Now().Add(10 * time.Second)) 
+				conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 				if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 					return
 				}
@@ -230,7 +230,7 @@ func (r *Router) handleSSE(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	// No CORS header here: the router CORS middleware owns origin policy.
 
 	log.Printf("SSE connected: user=%s device=%s", userID, deviceID)
 

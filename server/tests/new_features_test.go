@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mysync-server/internal/api"
+	"mysync-server/internal/auth"
 	"mysync-server/internal/config"
 	"mysync-server/internal/models"
 	"mysync-server/internal/storage"
@@ -89,27 +90,74 @@ func TestEmailValidation(t *testing.T) {
 	}
 }
 
-// TestPairingCodeFlow exercises the SMTP-free device registration path:
-// request a pairing code, redeem it for a device JWT, and use the JWT
-// against a protected endpoint.
+// TestPairingCodeFlow exercises device registration via pairing code:
+// generation requires an already-paired device (unauthenticated generation
+// was an account takeover), redemption issues a device JWT.
 func TestPairingCodeFlow(t *testing.T) {
 	server := setupTestServerWith(t, nil)
 	defer server.Close()
 	defer server.DB.Close()
 
+	// Unauthenticated generation must be refused.
 	codeBody, _ := json.Marshal(map[string]string{"email": "pair@example.com"})
 	resp, err := http.Post(server.URL+"/auth/pairing",
 		"application/json", bytes.NewBuffer(codeBody))
 	if err != nil {
 		t.Fatalf("pairing request failed: %v", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated pairing generation, got %d", resp.StatusCode)
 	}
 
+	// Pair a first device via invite, then generate a code with its token.
+	invite, err := auth.NewService(server.DB, server.Config).
+		GenerateInviteToken("pair@example.com", time.Hour)
+	if err != nil {
+		t.Fatalf("mint invite: %v", err)
+	}
+	invBody, _ := json.Marshal(map[string]string{"token": invite, "device_name": "First"})
+	invResp, err := http.Post(server.URL+"/auth/invite", "application/json", bytes.NewBuffer(invBody))
+	if err != nil {
+		t.Fatalf("invite redeem failed: %v", err)
+	}
+	var first models.ActivateResponse
+	if err := json.NewDecoder(invResp.Body).Decode(&first); err != nil {
+		t.Fatalf("decode invite response: %v", err)
+	}
+	invResp.Body.Close()
+	if first.DeviceToken == "" {
+		t.Fatal("expected device token from invite")
+	}
+
+	// A code for a different account must be refused.
+	mismatchBody, _ := json.Marshal(map[string]string{"email": "victim@example.com"})
+	mismatchReq, _ := http.NewRequest("POST", server.URL+"/auth/pairing", bytes.NewBuffer(mismatchBody))
+	mismatchReq.Header.Set("Content-Type", "application/json")
+	mismatchReq.Header.Set("Authorization", "Bearer "+first.DeviceToken)
+	mismatchResp, err := http.DefaultClient.Do(mismatchReq)
+	if err != nil {
+		t.Fatalf("mismatch pairing request failed: %v", err)
+	}
+	mismatchResp.Body.Close()
+	if mismatchResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for pairing code for another account, got %d", mismatchResp.StatusCode)
+	}
+
+	// Authenticated generation for own account works.
+	genReq, _ := http.NewRequest("POST", server.URL+"/auth/pairing", bytes.NewBuffer(codeBody))
+	genReq.Header.Set("Content-Type", "application/json")
+	genReq.Header.Set("Authorization", "Bearer "+first.DeviceToken)
+	genResp, err := http.DefaultClient.Do(genReq)
+	if err != nil {
+		t.Fatalf("pairing generation failed: %v", err)
+	}
+	defer genResp.Body.Close()
+	if genResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", genResp.StatusCode)
+	}
 	var codeResp map[string]string
-	if err := json.NewDecoder(resp.Body).Decode(&codeResp); err != nil {
+	if err := json.NewDecoder(genResp.Body).Decode(&codeResp); err != nil {
 		t.Fatalf("decode pairing response: %v", err)
 	}
 	pairingCode := codeResp["pairing_code"]
@@ -141,6 +189,9 @@ func TestPairingCodeFlow(t *testing.T) {
 	}
 	if activate.DeviceToken == "" {
 		t.Fatal("expected device_token from pairing flow")
+	}
+	if activate.UserID != first.UserID {
+		t.Fatal("paired device must belong to the account that generated the code")
 	}
 
 	req, _ := http.NewRequest("GET", server.URL+"/devices", nil)
@@ -267,47 +318,39 @@ func TestSecurityHeaders(t *testing.T) {
 	}
 }
 
-// mintDeviceToken runs the magic-link + activate handshake to obtain a
-// device JWT for the provided server. The server must be configured without
-// SMTP (the default in tests) so the token is returned directly.
+// mintDeviceToken obtains a device JWT via the invite path: mint an invite
+// through the auth service (as the admin CLI would) and redeem it over
+// HTTP. Magic-link tokens are no longer returned to unauthenticated
+// callers when SMTP is unset, so tests must not rely on that.
 func mintDeviceToken(t *testing.T, server *TestServer) string {
 	t.Helper()
 
 	email := fmt.Sprintf("helper-%d@example.com", time.Now().UnixNano())
-	body, _ := json.Marshal(models.MagicLinkRequest{Email: email, DeviceName: "Helper"})
-	resp, err := http.Post(server.URL+"/auth/magic-link", "application/json", bytes.NewBuffer(body))
+	invite, err := auth.NewService(server.DB, server.Config).GenerateInviteToken(email, time.Hour)
 	if err != nil {
-		t.Fatalf("magic-link request failed: %v", err)
-	}
-	defer resp.Body.Close()
-
-	var mlResp map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&mlResp); err != nil {
-		t.Fatalf("decode magic-link response: %v", err)
-	}
-	token, _ := mlResp["token"].(string)
-	if token == "" {
-		t.Fatal("expected token in magic-link response (SMTP should be disabled in tests)")
+		t.Fatalf("mint invite: %v", err)
 	}
 
-	activate, _ := json.Marshal(models.ActivateRequest{Token: token})
-	req, _ := http.NewRequest("POST", server.URL+"/auth/activate", bytes.NewBuffer(activate))
+	body, _ := json.Marshal(map[string]string{"token": invite, "device_name": "Helper"})
+	req, _ := http.NewRequest("POST", server.URL+"/auth/invite", bytes.NewBuffer(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Browser", "chrome")
-	req.Header.Set("X-Device-Name", "Helper Browser")
 
-	actResp, err := http.DefaultClient.Do(req)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("activate failed: %v", err)
+		t.Fatalf("invite redeem failed: %v", err)
 	}
-	defer actResp.Body.Close()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("invite redeem returned %d", resp.StatusCode)
+	}
 
 	var result models.ActivateResponse
-	if err := json.NewDecoder(actResp.Body).Decode(&result); err != nil {
-		t.Fatalf("decode activate response: %v", err)
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode invite response: %v", err)
 	}
 	if result.DeviceToken == "" {
-		t.Fatal("expected device token from activate")
+		t.Fatal("expected device token from invite")
 	}
 	return result.DeviceToken
 }

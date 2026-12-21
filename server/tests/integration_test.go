@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mysync-server/internal/api"
+	"mysync-server/internal/auth"
 	"mysync-server/internal/config"
 	"mysync-server/internal/models"
 	"mysync-server/internal/storage"
@@ -32,12 +33,12 @@ func setupTestServer(t *testing.T) *TestServer {
 
 	// Create test configuration
 	cfg := &config.Config{
-		ServerAddress: ":0", // Let system choose port
-		DatabaseURL:   dbPath,
-		JWTSecret:     "test-secret-key-for-testing-only",
-		QuotaLimitMB:  10, // Small quota for testing
-		TokenTTL:      time.Hour,
-		SMTPHost:      "", // No SMTP for testing
+		ServerAddress:  ":0", // Let system choose port
+		DatabaseURL:    dbPath,
+		JWTSecret:      "test-secret-key-for-testing-only",
+		QuotaLimitMB:   10, // Small quota for testing
+		TokenTTL:       time.Hour,
+		SMTPHost:       "", // No SMTP for testing
 		AllowedOrigins: []string{"*"},
 	}
 
@@ -102,19 +103,24 @@ func TestCompleteUserFlow(t *testing.T) {
 		}
 		defer resp.Body.Close()
 
-		if resp.StatusCode != http.StatusOK {
-			t.Errorf("Expected status 200, got %d", resp.StatusCode)
+		// SMTP is not configured in tests: the endpoint must fail closed
+		// and must NOT return a token to the unauthenticated caller.
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("Expected status 503 (SMTP unset), got %d", resp.StatusCode)
 		}
-
 		var result map[string]interface{}
 		json.NewDecoder(resp.Body).Decode(&result)
-
-		// In test mode (no SMTP), the token should be returned directly
-		if token, exists := result["token"]; exists {
-			magicToken = token.(string)
-		} else {
-			t.Error("Expected magic token in response")
+		if _, exists := result["token"]; exists {
+			t.Error("magic token must not be returned when SMTP is unset")
 		}
+
+		// Obtain a token the way the mailer would receive it, to exercise
+		// the activation step below.
+		tok, err := auth.NewService(server.DB, server.Config).GenerateMagicLink(email, deviceName)
+		if err != nil {
+			t.Fatalf("GenerateMagicLink: %v", err)
+		}
+		magicToken = tok
 	})
 
 	// Step 2: Activate device
@@ -482,10 +488,10 @@ func TestAPIValidation(t *testing.T) {
 func TestMain(m *testing.M) {
 	// Set up test environment
 	os.Setenv("JWT_SECRET", "test-secret-key-for-testing-only")
-	
+
 	// Run tests
 	code := m.Run()
-	
+
 	// Clean up and exit
 	os.Exit(code)
 }
@@ -495,18 +501,21 @@ func BenchmarkCompleteFlow(b *testing.B) {
 	server := setupTestServer(&testing.T{})
 	defer server.Close()
 	defer server.DB.Close()
+	// Dev mode: magic-link is the login shortcut and is exempt from the
+	// unauthenticated rate limits that would otherwise throttle the loop.
+	server.Config.DevMode = true
 
 	b.ResetTimer()
-	
+
 	for i := 0; i < b.N; i++ {
 		email := fmt.Sprintf("test%d@example.com", i)
-		
+
 		// Request magic link
 		payload := models.MagicLinkRequest{
 			Email:      email,
 			DeviceName: "Benchmark Device",
 		}
-		
+
 		body, _ := json.Marshal(payload)
 		resp, _ := http.Post(server.URL+"/auth/magic-link", "application/json", bytes.NewBuffer(body))
 		resp.Body.Close()

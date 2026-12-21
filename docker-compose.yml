@@ -23,7 +23,15 @@ services:
       - SMTP_USERNAME=${SMTP_USERNAME:-}
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - SMTP_FROM=${SMTP_FROM:-noreply@localhost}
-      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:?ALLOWED_ORIGINS must be set}
+      # Empty is fine: extension origins are always allowed. A literal *
+      # is ignored outside dev mode (startup warning).
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      - DOMAIN=${DOMAIN:-}
+      - BOOTSTRAP_EMAIL=${BOOTSTRAP_EMAIL:-admin@localhost}
+      # Behind nginx: set TRUST_PROXY=true in .env and have nginx append
+      # X-Forwarded-For. DEV_MODE must stay false on a public server.
+      - TRUST_PROXY=${TRUST_PROXY:-false}
+      - DEV_MODE=${DEV_MODE:-false}
     volumes:
       - mysync-data:/app/data
     ports:

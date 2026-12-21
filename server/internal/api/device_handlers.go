@@ -235,41 +235,6 @@ func (r *Router) attachQuotaHistoryBreakdown(userID string, q *models.QuotaStatu
 	return rows.Err()
 }
 
-// updateQuota handles POST /admin/quota
-func (r *Router) updateQuota(w http.ResponseWriter, req *http.Request) {
-	userID := getUserID(req.Context())
-
-	var payload struct {
-		UserID    string `json:"user_id"`
-		LimitMB   int64  `json:"new_limit_mb"`
-	}
-	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
-		writeError(w, "Invalid JSON payload", http.StatusBadRequest)
-		return
-	}
-
-	if payload.UserID == "" {
-		payload.UserID = userID
-	}
-	if payload.UserID != userID {
-		writeError(w, "Forbidden", http.StatusForbidden)
-		return
-	}
-	if payload.LimitMB <= 0 {
-		writeError(w, "new_limit_mb must be > 0", http.StatusBadRequest)
-		return
-	}
-
-	_, err := r.db.Exec(`UPDATE users SET quota_limit_mb = ? WHERE id = ?`, payload.LimitMB, payload.UserID)
-	if err != nil {
-		log.Printf("Failed to update quota: %v", err)
-		writeError(w, "Database error", http.StatusInternalServerError)
-		return
-	}
-
-	writeJSON(w, map[string]string{"message": "Quota updated"})
-}
-
 // Helper functions
 
 func (r *Router) getDevicesForUser(userID string) ([]models.Device, error) {

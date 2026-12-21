@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"html"
 	"log"
 	"net/http"
 	"net/mail"
@@ -66,6 +67,25 @@ func (r *Router) createMagicLink(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// Per-email cap: stops inbox flooding and token churn for one victim
+	// address even from many IPs.
+	if allowed, retryAfter := r.magicLinkEmailLimiter.allow(email); !allowed {
+		writeTooManyRequests(w, retryAfter)
+		return
+	}
+
+	// Fail closed when email cannot be sent. Returning the raw token to an
+	// unauthenticated caller who merely supplied an email address is an
+	// account takeover; the SMTP-free paths are invite tokens (admin CLI)
+	// and pairing codes from an already-paired device. DEV_MODE above is
+	// the only mode that returns credentials inline.
+	if !r.config.IsSMTPEnabled() {
+		writeError(w, "Email sign-in is not configured on this server. "+
+			"Use an invite token, or generate a pairing code from an already-paired device.",
+			http.StatusServiceUnavailable)
+		return
+	}
+
 	token, err := r.authService.GenerateMagicLink(email, request.DeviceName)
 	if err != nil {
 		log.Printf("Failed to generate magic link: %v", err)
@@ -79,26 +99,38 @@ func (r *Router) createMagicLink(w http.ResponseWriter, req *http.Request) {
 	// click through a web form that then calls the API.
 	link := r.buildMagicLinkURL(req, token)
 
-	if r.config.IsSMTPEnabled() {
-		if err := r.mailer.SendMagicLink(email, link, token); err != nil {
-			log.Printf("Failed to send magic link email to %s: %v", email, err)
-			writeError(w, "Failed to send magic link email", http.StatusBadGateway)
-			return
-		}
-		writeJSON(w, map[string]string{
-			"message": "Magic link sent to your email",
-		})
+	if err := r.mailer.SendMagicLink(email, link, token); err != nil {
+		log.Printf("Failed to send magic link email to %s: %v", email, err)
+		writeError(w, "Failed to send magic link email", http.StatusBadGateway)
 		return
 	}
-
-	// SMTP not configured — return the token so self-hosters without email can
-	// still bootstrap.  Never enable this behaviour in production deployments
-	// that rely on email-based authentication.
 	writeJSON(w, map[string]string{
-		"message": "Magic link generated (SMTP not configured)",
-		"token":   token,
-		"link":    link,
+		"message": "Magic link sent to your email",
 	})
+}
+
+// activateLandingPage handles GET /auth/activate?token=... — the link in
+// the magic-link email. It deliberately does NOT consume the token (mail
+// scanners prefetch links); it shows the token so the user can paste it
+// into the extension, which redeems it via POST.
+func (r *Router) activateLandingPage(w http.ResponseWriter, req *http.Request) {
+	token := html.EscapeString(strings.TrimSpace(req.URL.Query().Get("token")))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>MySync sign-in</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 3rem auto; padding: 0 1rem;">
+<h1>MySync sign-in</h1>
+<p>Copy this token and paste it into the MySync extension to finish
+pairing this browser. It expires in 15 minutes and can be used once.</p>
+<p><input readonly value="` + token + `" style="width: 100%; padding: 0.5rem; font-family: monospace;"
+  onclick="this.select()"></p>
+<p>Opening this page did not use the token. If you did not request this
+email, you can ignore it.</p>
+</body>
+</html>`))
 }
 
 // activateDevice handles POST /auth/activate
@@ -139,30 +171,45 @@ func (r *Router) activateDevice(w http.ResponseWriter, req *http.Request) {
 
 // createPairingCode handles POST /auth/pairing
 //
-// Generates a short-lived numeric code tied to a user (identified by email)
-// which a new device can redeem via POST /devices/register. This is the
-// SMTP-free fallback described in the PRD.
+// Generates a short-lived numeric code bound to the AUTHENTICATED user's
+// account, which a new device can redeem via POST /devices/register.
+// Authentication is required (see router): minting a code for a bare email
+// address let anyone who knew an email pair a device into that account.
 func (r *Router) createPairingCode(w http.ResponseWriter, req *http.Request) {
+	userID := getUserID(req.Context())
+	if userID == "" {
+		writeSimpleUnauthorized(w, "Authorization header required")
+		return
+	}
+
+	// The email field is optional now (the account comes from the token).
+	// Older clients send it; if present it must match the authenticated
+	// account so a code can never be minted for someone else.
 	var payload struct {
 		Email string `json:"email"`
 	}
-	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
-		writeError(w, "Invalid JSON payload", http.StatusBadRequest)
-		return
+	if req.Body != nil {
+		_ = json.NewDecoder(req.Body).Decode(&payload)
+	}
+	if strings.TrimSpace(payload.Email) != "" {
+		email, ok := validateEmail(payload.Email)
+		if !ok {
+			writeError(w, "Invalid email address", http.StatusBadRequest)
+			return
+		}
+		accountEmail, err := r.authService.UserEmail(userID)
+		if err != nil {
+			log.Printf("Failed to look up account email: %v", err)
+			writeError(w, "Failed to generate pairing code", http.StatusInternalServerError)
+			return
+		}
+		if email != strings.ToLower(accountEmail) {
+			writeError(w, "Pairing codes can only be generated for your own account", http.StatusForbidden)
+			return
+		}
 	}
 
-	if payload.Email == "" {
-		writeError(w, "Email is required", http.StatusBadRequest)
-		return
-	}
-
-	email, ok := validateEmail(payload.Email)
-	if !ok {
-		writeError(w, "Invalid email address", http.StatusBadRequest)
-		return
-	}
-
-	code, err := r.authService.GeneratePairingCode(email)
+	code, err := r.authService.GeneratePairingCode(userID)
 	if err != nil {
 		log.Printf("Failed to generate pairing code: %v", err)
 		writeError(w, "Failed to generate pairing code", http.StatusInternalServerError)
