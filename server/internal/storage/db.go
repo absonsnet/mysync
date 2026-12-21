@@ -294,3 +294,25 @@ func EnsureServerEpoch(db *DB) (string, error) {
 	}
 	return epoch, nil
 }
+
+// Backup writes a consistent snapshot of the database to dest using
+// SQLite VACUUM INTO, which is safe while the server is running (it
+// includes WAL content, unlike copying the .db file). It refuses to
+// overwrite an existing file.
+func Backup(db *DB, dest string) error {
+	if _, err := os.Stat(dest); err == nil {
+		return fmt.Errorf("backup destination already exists: %s", dest)
+	}
+	if dir := filepath.Dir(dest); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return fmt.Errorf("create backup directory: %w", err)
+		}
+	}
+	// VACUUM INTO does not accept a bound parameter in all drivers;
+	// quote the path as a SQL string literal with '' escaping.
+	quoted := "'" + strings.ReplaceAll(dest, "'", "''") + "'"
+	if _, err := db.Exec("VACUUM INTO " + quoted); err != nil {
+		return fmt.Errorf("vacuum into %s: %w", dest, err)
+	}
+	return nil
+}
