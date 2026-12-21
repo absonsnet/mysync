@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -28,6 +29,7 @@ type Router struct {
 	authService *auth.Service
 	mailer      *mailer.Mailer
 	rateLimiter *rateLimiter
+	realtime    *realtimeHub
 
 	// Limiters for unauthenticated auth endpoints. These are the brute-force
 	// / email-bombing defence; the per-device limiter above only covers
@@ -64,6 +66,7 @@ func NewRouter(db *storage.DB, cfg *config.Config) http.Handler {
 		authService: auth.NewService(db, cfg),
 		mailer:      mailer.New(cfg),
 		rateLimiter: newRateLimiter(cfg.RateLimitPerMinute, time.Minute),
+		realtime:    newRealtimeHub(),
 
 		// Magic link: generous per IP (shared NATs), tight per email so a
 		// victim's inbox can't be flooded and tokens can't be churned.
@@ -266,6 +269,7 @@ func (r *Router) authenticate(next http.Handler, allowQueryToken bool) http.Hand
 		ctx := req.Context()
 		ctx = setUserID(ctx, claims.UserID)
 		ctx = setDeviceID(ctx, claims.DeviceID)
+		ctx = setDeviceToken(ctx, token)
 		next.ServeHTTP(w, req.WithContext(ctx))
 	})
 }
@@ -417,14 +421,70 @@ func (r *Router) requestLogger(next http.Handler) http.Handler {
 	})
 }
 
+// statusRecorder captures the status code for request logging. It must
+// transparently pass through the optional ResponseWriter interfaces the
+// realtime handlers depend on — http.Flusher (SSE) and http.Hijacker
+// (WebSocket upgrade) — plus Unwrap for http.ResponseController. Embedding
+// the interface alone does not promote those methods in a usable way for
+// type assertions against the recorder, which is exactly how realtime
+// silently broke: WS upgrades returned 500 and SSE never flushed.
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
-	s.status = code
+	if !s.wroteHeader {
+		s.status = code
+		s.wroteHeader = true
+	}
 	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	if !s.wroteHeader {
+		s.WriteHeader(http.StatusOK)
+	}
+	return s.ResponseWriter.Write(b)
+}
+
+// Flush implements http.Flusher for SSE.
+func (s *statusRecorder) Flush() {
+	if !s.wroteHeader {
+		s.WriteHeader(http.StatusOK)
+	}
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Hijack implements http.Hijacker for WebSocket upgrades.
+func (s *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := s.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, fmt.Errorf("underlying ResponseWriter does not support hijacking")
+	}
+	if !s.wroteHeader {
+		// The upgrade response is written by the websocket library on the
+		// hijacked connection; record it as the 101 it will send.
+		s.status = http.StatusSwitchingProtocols
+		s.wroteHeader = true
+	}
+	return h.Hijack()
+}
+
+// Push implements http.Pusher when the underlying writer supports it.
+func (s *statusRecorder) Push(target string, opts *http.PushOptions) error {
+	if p, ok := s.ResponseWriter.(http.Pusher); ok {
+		return p.Push(target, opts)
+	}
+	return http.ErrNotSupported
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (s *statusRecorder) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
 }
 
 // securityHeaders applies a conservative set of security headers to every

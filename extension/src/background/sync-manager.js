@@ -68,6 +68,13 @@
       logger.log('Server not configured, skipping sync');
       return { error: 'Not configured' };
     }
+    // syncEnabled=false stops every AUTOMATIC path (alarms, realtime
+    // nudges, tab-event queue, fast loop) centrally here, so no caller can
+    // forget the check. An explicit manual sync (options.manual) still
+    // runs: the user pressed the button.
+    if (config.syncEnabled === false && options.manual !== true) {
+      return { skipped: true, disabled: true };
+    }
 
     // Server told us to back off. Every caller (fast loop, alarms, SSE nudge,
     // popup) lands here, so refuse cheaply and schedule exactly one wake-up
@@ -185,12 +192,25 @@
       result.eventsSynced = applied;
       this.updateServerVersion(eventsResponse.serverVersion);
 
-      if (eventsResponse.acknowledged) {
-        await this.tabManager.clearEventQueue();
+      const failedEvents = eventsResponse.failedEvents || [];
+      if (failedEvents.length > 0) {
+        // Server stored everything except these. Keep only the retryable
+        // failures queued; non-retryable ones (unknown type etc.) are
+        // dropped so they cannot wedge the queue forever.
+        const keepIndexes = failedEvents.filter((f) => f.retryable).map((f) => f.index);
+        const kept = await this.tabManager.removeUploadedEvents(queuedEvents, keepIndexes);
+        result.eventsFailed = failedEvents.length;
+        logger.warn('[MySync:sync] server failed some events; kept retryable in queue', {
+          failed: failedEvents.length,
+          keptInQueue: kept
+        });
+        skipHistoryBackfillThisSync = true;
+      } else if (eventsResponse.acknowledged) {
+        await this.tabManager.removeUploadedEvents(queuedEvents, []);
         skipHistoryBackfillThisSync = true;
       }
 
-      if (applied === 0 && nQueued > 0 && eventsResponse.acknowledged) {
+      if (applied === 0 && nQueued > 0 && eventsResponse.acknowledged && failedEvents.length === 0) {
         logger.info(
           '[MySync:history] doSync: event upload acknowledged; no new history row (server dedup / no-op)',
           { queued: nQueued, conflicts }
@@ -442,7 +462,7 @@
     this.syncBackoffMs = 1000;
 
     try {
-      return await this.performSync({ full: true });
+      return await this.performSync({ full: true, manual: true });
     } finally {
       // Restore backoff if sync failed
       if (this.syncBackoffMs > 1000) {
@@ -710,6 +730,10 @@
       for (let i = 0; i < events.length; i += chunkSize) {
         const chunk = events.slice(i, i + chunkSize);
         const resp = await this.apiClient.uploadEvents({ events: chunk });
+        if (resp && resp.failedCount > 0 && (resp.failedEvents || []).some((f) => f.retryable)) {
+          // Leave the watermark where it is so the window is retried.
+          throw new Error(`backfill chunk partially failed (${resp.failedCount})`);
+        }
         if (typeof logger !== 'undefined' && logger.info) {
           logger.info('[MySync:history] backfill chunk', {
             gapMs: now - lastAct,
@@ -830,6 +854,9 @@
       for (let i = 0; i < events.length; i += chunkSize) {
         const chunk = events.slice(i, i + chunkSize);
         const resp = await this.apiClient.uploadEvents({ events: chunk });
+        if (resp && resp.failedCount > 0 && (resp.failedEvents || []).some((f) => f.retryable)) {
+          throw new Error(`history import chunk partially failed (${resp.failedCount})`);
+        }
         totalApplied += (resp && resp.appliedCount) || 0;
         if (typeof logger !== 'undefined' && logger.info) {
           logger.info('[MySync:history] importBrowserHistory: chunk', {

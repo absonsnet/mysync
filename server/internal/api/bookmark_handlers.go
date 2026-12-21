@@ -3,6 +3,7 @@ package api
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -43,6 +44,7 @@ func (r *Router) getBookmarks(w http.ResponseWriter, req *http.Request) {
 // putBookmarks handles PUT /bookmarks (full tree replace, optimistic version).
 func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 	userID := getUserID(req.Context())
+	deviceID := getDeviceID(req.Context())
 	var body models.BookmarksPutRequest
 	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 		writeError(w, "Invalid JSON payload", http.StatusBadRequest)
@@ -107,6 +109,11 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 	if err := tx.Commit(); err != nil {
 		writeError(w, "Database error", http.StatusInternalServerError)
 		return
+	}
+	if changed {
+		// Other devices pull on this instead of waiting for their poll.
+		r.notifyUser(userID, fmt.Sprintf(
+			`{"type":"bookmark_change","device_id":%q,"version":%d}`, deviceID, newVer))
 	}
 	writeJSON(w, map[string]int64{"version": newVer, "changed": boolToInt(changed)})
 }

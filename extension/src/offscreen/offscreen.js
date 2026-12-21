@@ -43,7 +43,7 @@ function connect() {
 
   socket.onmessage = (event) => {
     if (!event?.data) return;
-    if (String(event.data).includes('"ping"') || String(event.data).includes('"connected"')) return;
+    if (event.data === 'pong' || String(event.data).includes('"ping"') || String(event.data).includes('"connected"')) return;
     ext.runtime.sendMessage({ type: 'REALTIME_NOTIFY', payload: event.data }).catch(() => {});
   };
 

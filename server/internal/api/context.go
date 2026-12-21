@@ -8,8 +8,9 @@ import (
 type contextKey string
 
 const (
-	userIDKey   contextKey = "user_id"
-	deviceIDKey contextKey = "device_id"
+	userIDKey      contextKey = "user_id"
+	deviceIDKey    contextKey = "device_id"
+	deviceTokenKey contextKey = "device_token"
 )
 
 // setUserID stores user ID in context
@@ -34,6 +35,20 @@ func setDeviceID(ctx context.Context, deviceID string) context.Context {
 func getDeviceID(ctx context.Context) string {
 	if deviceID, ok := ctx.Value(deviceIDKey).(string); ok {
 		return deviceID
+	}
+	return ""
+}
+
+// setDeviceToken stores the raw device token so long-lived realtime
+// streams can periodically revalidate it (revocation/expiry mid-stream).
+func setDeviceToken(ctx context.Context, token string) context.Context {
+	return context.WithValue(ctx, deviceTokenKey, token)
+}
+
+// getDeviceToken retrieves the raw device token from context.
+func getDeviceToken(ctx context.Context) string {
+	if token, ok := ctx.Value(deviceTokenKey).(string); ok {
+		return token
 	}
 	return ""
 }
