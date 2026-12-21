@@ -45,9 +45,13 @@ func main() {
 	if cfg.DevMode {
 		fmt.Fprintln(os.Stderr, "══════════════════════════════════════════════════════════")
 		fmt.Fprintln(os.Stderr, "  WARNING: DEV_MODE IS ENABLED")
-		fmt.Fprintln(os.Stderr, "  Magic links will return tokens directly. NEVER use")
-		fmt.Fprintln(os.Stderr, "  this in production.")
+		fmt.Fprintln(os.Stderr, "  /auth/magic-link instantly creates a paired device for")
+		fmt.Fprintln(os.Stderr, "  ANY email address, no password or email check. On a")
+		fmt.Fprintln(os.Stderr, "  public server this is a complete account takeover for")
+		fmt.Fprintln(os.Stderr, "  every user. Set DEV_MODE=false (or remove it) unless")
+		fmt.Fprintln(os.Stderr, "  this is a local development machine.")
 		fmt.Fprintln(os.Stderr, "══════════════════════════════════════════════════════════")
+		log.Println("WARNING: DEV_MODE=true — dev instant-login is exposed on /auth/magic-link. Never run this on a public server.")
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -65,7 +69,7 @@ func main() {
 			runInvite(cfg, os.Args[2:])
 			return
 		case "unpair-all":
-			runUnpairAll(cfg)
+			runUnpairAll(cfg, os.Args[2:])
 			return
 		case "serve", "run":
 			// Fall through to normal server startup below.
@@ -221,6 +225,7 @@ func runInvite(cfg *config.Config, args []string) {
 		log.Fatalf("Failed to run migrations: %v", err)
 	}
 
+	*email = strings.ToLower(strings.TrimSpace(*email))
 	authSvc := auth.NewService(db, cfg)
 	token, err := authSvc.GenerateInviteToken(*email, *ttl)
 	if err != nil {
@@ -245,7 +250,24 @@ func runInvite(cfg *config.Config, args []string) {
 // runUnpairAll revokes every paired device so the next server start can print
 // a fresh bootstrap invite (same as an empty devices table). Use after
 // "deleting" data in extensions only cleared local state — server rows stay.
-func runUnpairAll(cfg *config.Config) {
+func runUnpairAll(cfg *config.Config, args []string) {
+	// Destructive and account-wide: require explicit confirmation unless
+	// --yes is passed (scripts).
+	confirmed := false
+	for _, a := range args {
+		if a == "--yes" || a == "-y" {
+			confirmed = true
+		}
+	}
+	if !confirmed {
+		fmt.Fprint(os.Stderr, "This revokes EVERY paired device on this server. Type 'yes' to continue: ")
+		var answer string
+		if _, err := fmt.Scanln(&answer); err != nil || strings.ToLower(strings.TrimSpace(answer)) != "yes" {
+			fmt.Fprintln(os.Stderr, "Aborted.")
+			os.Exit(1)
+		}
+	}
+
 	db, err := storage.NewDB(cfg.DatabaseURL)
 	if err != nil {
 		log.Fatalf("unpair-all: open db: %v", err)
@@ -349,7 +371,8 @@ func printUsage() {
 	fmt.Println("  mysync-server migrate status Print schema/database status")
 	fmt.Println("  mysync-server invite --email <addr> [--ttl 24h]")
 	fmt.Println("                                    Mint a one-time invite token (no SMTP needed)")
-	fmt.Println("  mysync-server unpair-all     Revoke all devices (then restart → bootstrap invite)")
+	fmt.Println("  mysync-server unpair-all [--yes]")
+	fmt.Println("                                    Revoke all devices (asks first; then restart → bootstrap invite)")
 	fmt.Println("  mysync-server help           Show this message")
 	fmt.Println()
 	fmt.Println("Configuration is read from environment variables; see .env.example.")

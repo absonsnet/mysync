@@ -50,8 +50,11 @@
     return response;
   }
 
+  // Pairing codes are minted by an already-paired device for its own
+  // account; the server requires the device token and binds the code to
+  // that account. The email is sent only as a consistency check.
   async requestPairingCode(email) {
-    const response = await this.request('POST', '/auth/pairing', {
+    const response = await this.authenticatedRequest('POST', '/auth/pairing', {
       email
     });
     return response;

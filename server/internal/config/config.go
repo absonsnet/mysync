@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -10,27 +11,35 @@ import (
 
 // Config holds all configuration for the server
 type Config struct {
-	ServerAddress string
-	DatabaseURL   string
-	Domain        string
-	SMTPHost      string
-	SMTPPort      int
-	SMTPUsername  string
-	SMTPPassword  string
-	SMTPFrom      string
-	JWTSecret     string
-	QuotaLimitMB  int64
-	TokenTTL      time.Duration
+	ServerAddress  string
+	DatabaseURL    string
+	Domain         string
+	SMTPHost       string
+	SMTPPort       int
+	SMTPUsername   string
+	SMTPPassword   string
+	SMTPFrom       string
+	JWTSecret      string
+	QuotaLimitMB   int64
+	TokenTTL       time.Duration
 	AllowedOrigins []string
-	DevMode       bool
+	DevMode        bool
+
+	// TrustProxy controls whether X-Forwarded-For is honoured when deriving
+	// the client IP for rate limiting and the localhost-only /metrics gate.
+	// Enable ONLY when the server sits behind a reverse proxy that appends
+	// to X-Forwarded-For (e.g. nginx proxy_add_x_forwarded_for) or sets it
+	// to a single value, and the server port is not directly reachable by
+	// clients — otherwise anyone can spoof their apparent IP.
+	TrustProxy bool
 
 	// MaxBodyBytes is the largest request body the server will accept. This
 	// primarily protects `/tabs/*` endpoints from oversized payloads.
 	MaxBodyBytes int64
 
 	// RateLimit is the max requests per device per minute for authenticated
-	// endpoints.  Unauthenticated endpoints are not rate-limited here; rely on
-	// the reverse proxy for that layer.
+	// endpoints. Unauthenticated auth endpoints have their own fixed
+	// per-IP/per-email limits in the API router.
 	RateLimitPerMinute int
 
 	// BootstrapEmail is the identity attached to the auto-generated invite
@@ -56,9 +65,10 @@ func Load() (*Config, error) {
 		TokenTTL:           getEnvDuration("TOKEN_TTL", 24*time.Hour*30),
 		AllowedOrigins:     getEnvSlice("ALLOWED_ORIGINS", []string{}),
 		DevMode:            getEnvBool("DEV_MODE", false),
+		TrustProxy:         getEnvBool("TRUST_PROXY", false),
 		MaxBodyBytes:       getEnvInt64("MAX_BODY_BYTES", 2*1024*1024),
 		RateLimitPerMinute: getEnvInt("RATE_LIMIT_PER_MINUTE", 120),
-		BootstrapEmail:     getEnv("BOOTSTRAP_EMAIL", "admin@localhost"),
+		BootstrapEmail:     strings.ToLower(strings.TrimSpace(getEnv("BOOTSTRAP_EMAIL", "admin@localhost"))),
 	}
 
 	return config, nil
@@ -68,17 +78,34 @@ func Load() (*Config, error) {
 // called after Load() and before the server starts accepting traffic.
 func (c *Config) Validate() error {
 	if strings.TrimSpace(c.JWTSecret) == "" {
-		return fmt.Errorf("JWT_SECRET is required — set a strong secret (>= 32 characters) via environment variable")
+		return fmt.Errorf("JWT_SECRET is required — set a strong secret (32+ characters recommended) via environment variable")
 	}
 
 	if len(c.JWTSecret) < 16 {
 		return fmt.Errorf("JWT_SECRET must be at least 16 characters for adequate entropy")
 	}
 
+	// Warn loudly below 32 chars but do not refuse to start: an existing
+	// deployment with a shorter secret must keep running after upgrade.
+	// Rotating the secret invalidates every paired device token, so this
+	// is an operator decision, not something to force via a crash loop.
+	if len(c.JWTSecret) < 32 {
+		log.Printf("WARNING: JWT_SECRET is only %d characters; 32+ is strongly recommended. "+
+			"Rotating it will unpair all devices, so plan the change.", len(c.JWTSecret))
+	}
+
 	if !c.DevMode {
 		for _, origin := range c.AllowedOrigins {
 			if strings.TrimSpace(origin) == "*" {
-				return fmt.Errorf("ALLOWED_ORIGINS wildcard '*' is not permitted in production — specify exact origins")
+				// Do not refuse to start: an existing deployment may carry
+				// ALLOWED_ORIGINS=* from before this check existed, and a
+				// crash loop on upgrade helps nobody. The router ignores
+				// the wildcard outside dev mode and falls back to
+				// extension-origins-only; warn loudly so the operator
+				// removes it.
+				log.Printf("WARNING: ALLOWED_ORIGINS contains '*', which is ignored in production. " +
+					"Only browser-extension origins (plus any exact origins listed) are allowed. " +
+					"Remove '*' from ALLOWED_ORIGINS — leave it empty or list exact origins.")
 			}
 		}
 	}
@@ -160,7 +187,24 @@ func getEnvBool(key string, defaultValue bool) bool {
 	return defaultValue
 }
 
-// IsSMTPEnabled returns true if SMTP configuration is available
+// IsSMTPEnabled returns true if SMTP configuration is available. The
+// placeholder values shipped in .env.example count as NOT configured: a
+// deployment that copied the example unedited must fail closed on
+// magic-link (503, no token returned) rather than attempt to send with
+// fake credentials.
 func (c *Config) IsSMTPEnabled() bool {
-	return c.SMTPHost != "" && c.SMTPUsername != "" && c.SMTPPassword != ""
+	if c.SMTPHost == "" || c.SMTPUsername == "" || c.SMTPPassword == "" {
+		return false
+	}
+	username := strings.ToLower(strings.TrimSpace(c.SMTPUsername))
+	password := strings.ToLower(strings.TrimSpace(c.SMTPPassword))
+	if username == "your-email@gmail.com" ||
+		strings.Contains(username, "yourdomain") ||
+		strings.Contains(password, "your-") ||
+		strings.Contains(password, "placeholder") ||
+		strings.Contains(password, "change-me") ||
+		strings.Contains(password, "changeme") {
+		return false
+	}
+	return true
 }

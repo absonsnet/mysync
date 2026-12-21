@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -27,15 +28,26 @@ type Router struct {
 	authService *auth.Service
 	mailer      *mailer.Mailer
 	rateLimiter *rateLimiter
+
+	// Limiters for unauthenticated auth endpoints. These are the brute-force
+	// / email-bombing defence; the per-device limiter above only covers
+	// requests that already hold a device token. In-memory is fine for the
+	// single-instance deployment model, and the limiter prunes idle keys.
+	magicLinkIPLimiter    *rateLimiter // magic-link requests per IP
+	magicLinkEmailLimiter *rateLimiter // magic-link requests per email
+	authAttemptIPLimiter  *rateLimiter // activate + invite attempts per IP
+	pairingIPLimiter      *rateLimiter // pairing-code generation per IP
+	registerIPLimiter     *rateLimiter // pairing-code redemption attempts per IP
+	registerGlobalLimiter *rateLimiter // pairing-code redemption attempts, all IPs
 	// serverEpoch identifies this database instance; see storage.EnsureServerEpoch.
 	serverEpoch string
 }
 
 var (
-	metricsMu           sync.Mutex
-	requestCount        int64
-	errorCount          int64
-	requestDurationSum  int64
+	metricsMu          sync.Mutex
+	requestCount       int64
+	errorCount         int64
+	requestDurationSum int64
 
 	// Version is injected at build time via -ldflags "-X mysync-server/internal/api.Version=..."
 	Version = "development"
@@ -52,6 +64,21 @@ func NewRouter(db *storage.DB, cfg *config.Config) http.Handler {
 		authService: auth.NewService(db, cfg),
 		mailer:      mailer.New(cfg),
 		rateLimiter: newRateLimiter(cfg.RateLimitPerMinute, time.Minute),
+
+		// Magic link: generous per IP (shared NATs), tight per email so a
+		// victim's inbox can't be flooded and tokens can't be churned.
+		magicLinkIPLimiter:    newRateLimiter(20, time.Hour),
+		magicLinkEmailLimiter: newRateLimiter(5, time.Hour),
+		// Activate/invite tokens are long random strings; this caps online
+		// guessing and request flooding without bothering real users.
+		authAttemptIPLimiter: newRateLimiter(30, 15*time.Minute),
+		pairingIPLimiter:     newRateLimiter(20, time.Hour),
+		// Pairing codes are only 6 digits with a 15-minute life: 10 guesses
+		// per IP per window makes brute force hopeless, and the global cap
+		// blunts distributed guessing (pairing is rare; sync is unaffected
+		// if this ever trips).
+		registerIPLimiter:     newRateLimiter(10, 15*time.Minute),
+		registerGlobalLimiter: newRateLimiter(100, 15*time.Minute),
 	}
 
 	// Best effort: an unreadable epoch just means clients skip the reset check
@@ -71,23 +98,36 @@ func NewRouter(db *storage.DB, cfg *config.Config) http.Handler {
 	r.Use(r.securityHeaders)
 	r.Use(r.bodySizeLimit)
 
-	allowedOrigins := cfg.AllowedOrigins
-	// AllowCredentials must be false when using the "*" wildcard or the
-	// browser rejects the preflight. Honour the common case gracefully.
-	allowCreds := true
-	for _, o := range allowedOrigins {
-		if o == "*" {
-			allowCreds = false
-			break
-		}
-	}
-
+	// CORS: an empty ALLOWED_ORIGINS must NOT mean allow-all (rs/cors treats
+	// an empty list that way, which silently voided the production wildcard
+	// ban). The extension is the only browser client, so extension origins
+	// are always allowed; anything else must be listed explicitly. A literal
+	// "*" is honoured only in dev mode (Validate rejects it in production,
+	// and this check keeps direct-constructed configs safe too).
+	// AllowCredentials stays false: auth is a bearer token, not cookies.
 	c := cors.New(cors.Options{
-		AllowedOrigins:   allowedOrigins,
+		AllowOriginFunc: func(origin string) bool {
+			if strings.HasPrefix(origin, "chrome-extension://") ||
+				strings.HasPrefix(origin, "moz-extension://") {
+				return true
+			}
+			for _, o := range cfg.AllowedOrigins {
+				if o == "*" {
+					if cfg.DevMode {
+						return true
+					}
+					continue
+				}
+				if o == origin {
+					return true
+				}
+			}
+			return false
+		},
 		AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders:   []string{"Authorization", "Content-Type", "X-Browser", "X-Device-Name"},
 		ExposedHeaders:   []string{"Retry-After", "X-Server-Epoch"},
-		AllowCredentials: allowCreds,
+		AllowCredentials: false,
 	})
 
 	return c.Handler(r)
@@ -98,18 +138,27 @@ func (r *Router) setupRoutes() {
 	r.HandleFunc("/healthz", r.healthCheck).Methods("GET")
 	r.HandleFunc("/metrics", r.metrics).Methods("GET")
 
-	// Authentication routes
+	// Authentication routes. Every unauthenticated endpoint is rate-limited
+	// per client IP (plus per email for magic-link, in the handler).
 	auth := r.PathPrefix("/auth").Subrouter()
-	auth.HandleFunc("/magic-link", r.createMagicLink).Methods("POST")
-	auth.HandleFunc("/activate", r.activateDevice).Methods("POST")
-	auth.HandleFunc("/pairing", r.createPairingCode).Methods("POST")
+	auth.Handle("/magic-link", r.ipRateLimitUnlessDev(r.magicLinkIPLimiter, http.HandlerFunc(r.createMagicLink))).Methods("POST")
+	// GET is the emailed-link landing page; it never consumes the token.
+	auth.HandleFunc("/activate", r.activateLandingPage).Methods("GET")
+	auth.Handle("/activate", r.ipRateLimit(r.authAttemptIPLimiter, http.HandlerFunc(r.activateDevice))).Methods("POST")
+	// Pairing codes are minted only by an already-paired device: generating
+	// one for a bare email address was an unauthenticated account takeover.
+	auth.Handle("/pairing", r.ipRateLimit(r.pairingIPLimiter,
+		r.authMiddleware(r.rateLimitMiddleware(http.HandlerFunc(r.createPairingCode))))).Methods("POST")
 	// Invite tokens are the SMTP-free bootstrap path.  Minted by the
 	// `mysync-server invite` CLI and redeemed here.
-	auth.HandleFunc("/invite", r.activateInvite).Methods("POST")
+	auth.Handle("/invite", r.ipRateLimit(r.authAttemptIPLimiter, http.HandlerFunc(r.activateInvite))).Methods("POST")
 
 	// /devices/register is intentionally NOT under the auth-required subrouter:
 	// the pairing flow registers a *new* device, so there is no token yet.
-	r.HandleFunc("/devices/register", r.registerDevice).Methods("POST")
+	// Redemption attempts are capped per IP and globally because pairing
+	// codes are short.
+	r.Handle("/devices/register", r.ipRateLimit(r.registerIPLimiter,
+		r.globalRateLimit(r.registerGlobalLimiter, http.HandlerFunc(r.registerDevice)))).Methods("POST")
 
 	// Device routes (require authentication)
 	devices := r.PathPrefix("/devices").Subrouter()
@@ -156,75 +205,135 @@ func (r *Router) setupRoutes() {
 	acct.Use(r.rateLimitMiddleware)
 	acct.HandleFunc("/purge-synced-data", r.purgeSyncedData).Methods("POST")
 
-	// Admin routes (require authentication)
-	admin := r.PathPrefix("/admin").Subrouter()
-	admin.Use(r.authMiddleware)
-	admin.Use(r.rateLimitMiddleware)
-	admin.HandleFunc("/quota", r.updateQuota).Methods("POST")
+	// No /admin routes: POST /admin/quota let any authenticated user raise
+	// their own quota (the extension never called it), so it was removed.
+	// Quota is operator-controlled via QUOTA_LIMIT_MB.
 
 	// Real-time routes (require authentication).  We don't apply the per-
 	// request rate limiter here because the long-lived connection would be
 	// penalised unfairly.
 	realtime := r.PathPrefix("/realtime").Subrouter()
-	realtime.Use(r.authMiddleware)
+	// EventSource/WebSocket cannot set an Authorization header, so realtime
+	// is the one place ?token= is accepted.
+	realtime.Use(r.realtimeAuthMiddleware)
 	realtime.HandleFunc("/ws", r.handleWebSocket).Methods("GET")
 	realtime.HandleFunc("/sse", r.handleSSE).Methods("GET")
 }
 
-// Middleware for authentication
+// Middleware for authentication. Bearer header only: a token in the query
+// string ends up in proxy and server logs, so ?token= is accepted solely
+// by realtimeAuthMiddleware below.
 func (r *Router) authMiddleware(next http.Handler) http.Handler {
+	return r.authenticate(next, false)
+}
+
+// realtimeAuthMiddleware additionally accepts ?token= because EventSource
+// and browser WebSocket cannot set an Authorization header.
+func (r *Router) realtimeAuthMiddleware(next http.Handler) http.Handler {
+	return r.authenticate(next, true)
+}
+
+func (r *Router) authenticate(next http.Handler, allowQueryToken bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		token := ""
 		authHeader := req.Header.Get("Authorization")
-		if authHeader == "" {
-			// Allow token via query param (for SSE/EventSource which can't set headers)
-			if token := req.URL.Query().Get("token"); token != "" {
-				claims, err := r.authService.ValidateDeviceToken(token)
-				if err != nil {
-					writeDeviceAuthFailure(w, err)
-					return
-				}
-
-				if err := r.authService.UpdateDeviceLastSeen(claims.DeviceID); err != nil {
-					log.Printf("Failed to update device last seen: %v", err)
-				}
-
-				ctx := req.Context()
-				ctx = setUserID(ctx, claims.UserID)
-				ctx = setDeviceID(ctx, claims.DeviceID)
-				next.ServeHTTP(w, req.WithContext(ctx))
+		if authHeader != "" {
+			parts := strings.SplitN(authHeader, " ", 2)
+			if len(parts) != 2 || parts[0] != "Bearer" {
+				writeSimpleUnauthorized(w, "Invalid authorization header format")
 				return
 			}
+			token = parts[1]
+		} else if allowQueryToken {
+			token = req.URL.Query().Get("token")
+		}
 
+		if token == "" {
 			writeSimpleUnauthorized(w, "Authorization header required")
 			return
 		}
 
-		// Extract Bearer token
-		parts := strings.SplitN(authHeader, " ", 2)
-		if len(parts) != 2 || parts[0] != "Bearer" {
-			writeSimpleUnauthorized(w, "Invalid authorization header format")
-			return
-		}
-
-		token := parts[1]
 		claims, err := r.authService.ValidateDeviceToken(token)
 		if err != nil {
 			writeDeviceAuthFailure(w, err)
 			return
 		}
 
-		// Update device last seen
 		if err := r.authService.UpdateDeviceLastSeen(claims.DeviceID); err != nil {
 			log.Printf("Failed to update device last seen: %v", err)
 		}
 
-		// Add claims to request context
 		ctx := req.Context()
 		ctx = setUserID(ctx, claims.UserID)
 		ctx = setDeviceID(ctx, claims.DeviceID)
-
 		next.ServeHTTP(w, req.WithContext(ctx))
 	})
+}
+
+// clientIP derives the client IP for rate limiting and the /metrics gate.
+// RemoteAddr by default; X-Forwarded-For is honoured only with
+// TRUST_PROXY=true, and then the LAST entry is used — that is the address
+// the nearest proxy actually saw, so a client-supplied first entry cannot
+// spoof it when the proxy appends (nginx proxy_add_x_forwarded_for).
+func (r *Router) clientIP(req *http.Request) string {
+	if r.config.TrustProxy {
+		if xff := req.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
+				return ip
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(req.RemoteAddr)
+	if err != nil || host == "" {
+		return req.RemoteAddr
+	}
+	return host
+}
+
+// ipRateLimit caps requests per client IP using the given limiter.
+func (r *Router) ipRateLimit(limiter *rateLimiter, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if allowed, retryAfter := limiter.allow(r.clientIP(req)); !allowed {
+			writeTooManyRequests(w, retryAfter)
+			return
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
+// ipRateLimitUnlessDev is ipRateLimit skipped in DEV_MODE, where the
+// magic-link endpoint is the local login shortcut and throttling it only
+// gets in the way of development.
+func (r *Router) ipRateLimitUnlessDev(limiter *rateLimiter, next http.Handler) http.Handler {
+	limited := r.ipRateLimit(limiter, next)
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if r.config.DevMode {
+			next.ServeHTTP(w, req)
+			return
+		}
+		limited.ServeHTTP(w, req)
+	})
+}
+
+// globalRateLimit caps requests across all clients (single bucket).
+func (r *Router) globalRateLimit(limiter *rateLimiter, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if allowed, retryAfter := limiter.allow("global"); !allowed {
+			writeTooManyRequests(w, retryAfter)
+			return
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
+func writeTooManyRequests(w http.ResponseWriter, retryAfter time.Duration) {
+	seconds := int(retryAfter.Seconds())
+	if seconds < 1 {
+		seconds = 1
+	}
+	w.Header().Set("Retry-After", fmt.Sprintf("%d", seconds))
+	writeError(w, "Rate limit exceeded", http.StatusTooManyRequests)
 }
 
 // Health check endpoint
@@ -239,15 +348,40 @@ func (r *Router) healthCheck(w http.ResponseWriter, req *http.Request) {
 	if Commit != "" && Commit != "unknown" {
 		v = fmt.Sprintf("%s (%s)", v, Commit)
 	}
-	writeJSON(w, map[string]string{
-		"status":       "ok",
+	// Actually check the database: a health endpoint that reports ok while
+	// every sync fails is worse than none. Version/epoch stay in the body
+	// either way — the extension displays the server version.
+	status := "ok"
+	statusCode := http.StatusOK
+	ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
+	defer cancel()
+	if err := r.db.PingContext(ctx); err != nil {
+		log.Printf("healthz: database ping failed: %v", err)
+		status = "error"
+		statusCode = http.StatusServiceUnavailable
+	}
+	writeJSONStatus(w, statusCode, map[string]string{
+		"status":       status,
 		"version":      v,
 		"server_epoch": r.serverEpoch,
 	})
 }
 
-// Basic metrics endpoint
+// Basic metrics endpoint. Localhost only: request/error counters are
+// operator data, not public. Behind a reverse proxy every request appears
+// to come from localhost, so forwarded requests are denied unless
+// TRUST_PROXY=true lets us see the real client IP (see clientIP). Do not
+// proxy /metrics publicly.
 func (r *Router) metrics(w http.ResponseWriter, req *http.Request) {
+	if req.Header.Get("X-Forwarded-For") != "" && !r.config.TrustProxy {
+		writeError(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	if ip := net.ParseIP(r.clientIP(req)); ip == nil || !ip.IsLoopback() {
+		writeError(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	w.WriteHeader(http.StatusOK)
 	metricsMu.Lock()
 	defer metricsMu.Unlock()
@@ -345,20 +479,11 @@ func (r *Router) rateLimitMiddleware(next http.Handler) http.Handler {
 			// RemoteAddr is "ip:port" and the port is ephemeral per connection,
 			// so keying on it whole hands every request its own fresh bucket —
 			// i.e. no limit at all. Key on the host only.
-			host, _, err := net.SplitHostPort(req.RemoteAddr)
-			if err != nil || host == "" {
-				host = req.RemoteAddr
-			}
-			deviceID = host
+			deviceID = r.clientIP(req)
 		}
 		allowed, retryAfter := r.rateLimiter.allow(deviceID)
 		if !allowed {
-			seconds := int(retryAfter.Seconds())
-			if seconds < 1 {
-				seconds = 1
-			}
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", seconds))
-			writeError(w, "Rate limit exceeded", http.StatusTooManyRequests)
+			writeTooManyRequests(w, retryAfter)
 			return
 		}
 		next.ServeHTTP(w, req)
