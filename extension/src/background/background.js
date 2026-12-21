@@ -1225,8 +1225,12 @@ class BackgroundService {
       
       await this.ext.offscreen.createDocument({
         url: this.ext.runtime.getURL('src/offscreen/offscreen.html'),
-        reasons: ['DOM_SCRAPING'], // Required reason
-        justification: 'Maintain WebSocket connection for real-time sync'
+        // Chrome's offscreen reason enum has no WebSocket/keepalive value;
+        // DOM_SCRAPING is the closest permitted reason for a document whose
+        // only job is holding a network connection open. The justification
+        // states the real use plainly for store review.
+        reasons: ['DOM_SCRAPING'],
+        justification: 'Hold a persistent WebSocket connection to the user-configured MySync server so tab, bookmark and history changes sync in real time; the MV3 service worker cannot keep a socket open while idle. No page content is read.'
       });
       
       logger.log('Offscreen document created');

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "MySync",
-  "version": "1.2.0",
-  "description": "Sync tabs across Chrome and Firefox browsers with self-hosted server",
+  "version": "1.3.0",
+  "description": "Sync tabs, bookmarks and history across Chrome and Firefox with your self-hosted MySync server",
   "permissions": [
     "tabs",
     "storage",
@@ -48,8 +48,8 @@
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'"
   },
-  "author": "MySync",
-  "homepage_url": "https://github.com/lachlanallison/mysync",
+  "author": "ABSONS Technologies",
+  "homepage_url": "https://github.com/absonsnet/mysync",
   "browser_specific_settings": {
     "gecko": {
       "id": "tabsync@mysync.com",
