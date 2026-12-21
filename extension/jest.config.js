@@ -8,8 +8,8 @@ module.exports = {
   collectCoverageFrom: [
     'shared/**/*.js',
     'src/**/*.js',
-    '!src/**/*.html',
     '!**/node_modules/**',
-    '!dist/**'
+    '!dist-chrome/**',
+    '!dist-firefox/**'
   ]
 };
