@@ -1,334 +1,186 @@
-# MySync Cross-Platform Makefile
-# Supports Windows (PowerShell), Linux, and macOS
+# MySync Makefile — POSIX shell (Linux/macOS; on Windows use Git Bash or
+# WSL for make targets, or run-server.ps1 to start the server).
+#
+# Version: extension/package.json is the single source of truth
+# (npm run version:sync writes it into the manifests + lockfile).
+# Git tags are unified vX.Y.Z for server + extension.
 
-# Variables
 BINARY_NAME := mysync-server
 SERVER_DIR := server
 EXTENSION_DIR := extension
 DIST_DIR := dist
 
-# Detect OS
 ifeq ($(OS),Windows_NT)
-    DETECTED_OS := Windows
     BINARY_EXT := .exe
-    RM := Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    MKDIR := New-Item -ItemType Directory -Force
-    COPY := Copy-Item -Recurse
-    DEVNULL := NUL
 else
-    DETECTED_OS := $(shell uname -s)
     BINARY_EXT :=
-    RM := rm -rf
-    MKDIR := mkdir -p
-    COPY := cp -r
-    DEVNULL := /dev/null
 endif
 
-VERSION := $(shell git describe --tags --abbrev=0 2>$(DEVNULL) || echo "v0.0.0-dev")
-COMMIT := $(shell git rev-parse --short HEAD 2>$(DEVNULL) || echo "unknown")
+EXT_VERSION := $(shell node -p "require('./extension/package.json').version" 2>/dev/null || echo 0.0.0)
+VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null || echo "v$(EXT_VERSION)-dev")
+COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+LDFLAGS := -s -w -X mysync-server/internal/api.Version=$(VERSION) -X mysync-server/internal/api.Commit=$(COMMIT)
+GO ?= go
 
-# Default target
 .PHONY: help
 help:
-	@echo "MySync Build System"
-	@echo "========================"
+	@echo "MySync Build System (version $(EXT_VERSION), build $(VERSION) $(COMMIT))"
 	@echo ""
-	@echo "Available commands:"
-	@echo "  make build           - Build server and extension"
-	@echo "  make server          - Build Go server only"
-	@echo "  make extension       - Build browser extension"
-	@echo "  make test            - Run all tests"
-	@echo "  make test-server     - Run Go server tests"
-	@echo "  make test-integration - Run integration tests"
-	@echo "  make clean           - Clean build artifacts"
-	@echo "  make docker          - Build Docker image"
-	@echo "  make docker-run      - Run with Docker Compose"
-	@echo "  make deploy          - Deploy to production"
-	@echo "  make dev             - Start development environment"
-	@echo "  make lint            - Run linters"
-	@echo "  make format          - Format code"
-	@echo ""
-	@echo "Extension specific:"
-	@echo "  make extension-chrome  - Build for Chrome"
-	@echo "  make extension-firefox - Build for Firefox"
-	@echo "  make extension-package - Create distribution packages"
-	@echo ""
-	@echo "OS detected: $(DETECTED_OS)"
+	@echo "  make build             server + extension (chrome+firefox)"
+	@echo "  make server            Go server binary (CGO_ENABLED=0)"
+	@echo "  make server-all        cross-compile server for release platforms"
+	@echo "  make extension-package versioned Chrome+Firefox zips in dist/"
+	@echo "  make extension-source  AMO source zip in dist/"
+	@echo "  make test              Go tests + extension jest"
+	@echo "  make lint              go vet + gofmt check + version check + addons-linter"
+	@echo "  make docker            build Docker image"
+	@echo "  make docker-run        docker compose up (127.0.0.1:8787)"
+	@echo "  make clean             build artifacts only (never data/volumes)"
+	@echo "  make release           test + packages + binaries + SHA256SUMS in dist/"
 
-# Build targets
+# --- Build -------------------------------------------------------------
 .PHONY: build
-build: server extension
+build: server extension-chrome extension-firefox
 
 .PHONY: server
 server:
-	@echo "Building Go server..."
-	cd $(SERVER_DIR) && CGO_ENABLED=1 go build -ldflags "-X mysync-server/internal/api.Version=$(VERSION) -X mysync-server/internal/api.Commit=$(COMMIT)" -o $(BINARY_NAME)$(BINARY_EXT) ./cmd
+	cd $(SERVER_DIR) && CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY_NAME)$(BINARY_EXT) ./cmd
 
-.PHONY: extension
-extension:
-	@echo "Building browser extension (release / minified)..."
-	@echo "NOTE: For local development you do NOT need this step —"
-	@echo "      load the ./extension folder directly as an unpacked extension."
-	cd $(EXTENSION_DIR) && npm install && npm run build
+# Release platforms. modernc.org/sqlite is pure Go, so CGO_ENABLED=0
+# cross-compiles everywhere with no C toolchain.
+PLATFORMS := linux/amd64 linux/arm64 windows/amd64 darwin/amd64 darwin/arm64
+.PHONY: server-all
+server-all:
+	@mkdir -p $(DIST_DIR)
+	@for p in $(PLATFORMS); do \
+		os=$${p%/*}; arch=$${p#*/}; ext=""; [ "$$os" = windows ] && ext=.exe; \
+		out=$(DIST_DIR)/$(BINARY_NAME)-$(VERSION)-$$os-$$arch$$ext; \
+		echo "building $$out"; \
+		(cd $(SERVER_DIR) && CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o ../$$out ./cmd) || exit 1; \
+	done
 
-.PHONY: extension-chrome
+.PHONY: extension extension-chrome extension-firefox
+extension: extension-chrome extension-firefox
 extension-chrome:
-	@echo "Building Chrome extension (release / minified)..."
-	cd $(EXTENSION_DIR) && npm install && npm run build:chrome
-
-.PHONY: extension-firefox
+	cd $(EXTENSION_DIR) && npm ci && npm run build:chrome
 extension-firefox:
-	@echo "Building Firefox extension (release / minified)..."
-	cd $(EXTENSION_DIR) && npm install && npm run build:firefox
+	cd $(EXTENSION_DIR) && npm ci && npm run build:firefox
 
+# Versioned store zips. Chrome and Firefox build into separate
+# dist-chrome/dist-firefox directories; each zip is verified to contain
+# the right browser's manifest at the package.json version.
 .PHONY: extension-package
 extension-package: extension-chrome extension-firefox
-	@echo "Creating extension packages..."
-ifeq ($(DETECTED_OS),Windows)
-	cd $(EXTENSION_DIR) && Compress-Archive -Path dist\* -DestinationPath ..\$(DIST_DIR)\chrome-extension.zip -Force
-	cd $(EXTENSION_DIR) && Compress-Archive -Path dist\* -DestinationPath ..\$(DIST_DIR)\firefox-extension.zip -Force
-else
-	$(MKDIR) $(DIST_DIR)
-	cd $(EXTENSION_DIR)/dist && zip -r ../../$(DIST_DIR)/chrome-extension.zip .
-	cd $(EXTENSION_DIR)/dist && zip -r ../../$(DIST_DIR)/firefox-extension.zip .
-endif
+	@mkdir -p $(DIST_DIR)
+	cd $(EXTENSION_DIR)/dist-chrome && zip -qr ../../$(DIST_DIR)/mysync-chrome-$(EXT_VERSION).zip .
+	cd $(EXTENSION_DIR)/dist-firefox && zip -qr ../../$(DIST_DIR)/mysync-firefox-$(EXT_VERSION).zip .
+	@unzip -p $(DIST_DIR)/mysync-chrome-$(EXT_VERSION).zip manifest.json | grep -q '"service_worker"' || { echo "ERROR: chrome zip manifest is not the Chrome manifest"; exit 1; }
+	@unzip -p $(DIST_DIR)/mysync-firefox-$(EXT_VERSION).zip manifest.json | grep -q '"gecko"' || { echo "ERROR: firefox zip manifest is not the Firefox manifest"; exit 1; }
+	@unzip -p $(DIST_DIR)/mysync-chrome-$(EXT_VERSION).zip manifest.json | grep -q '"version": "$(EXT_VERSION)"' || { echo "ERROR: chrome zip version mismatch"; exit 1; }
+	@unzip -p $(DIST_DIR)/mysync-firefox-$(EXT_VERSION).zip manifest.json | grep -q '"version": "$(EXT_VERSION)"' || { echo "ERROR: firefox zip version mismatch"; exit 1; }
+	@echo "Packaged dist/mysync-chrome-$(EXT_VERSION).zip and dist/mysync-firefox-$(EXT_VERSION).zip (manifests verified)"
 
-# Test targets
-.PHONY: test
-test: test-server test-integration
+# AMO requires source for minified submissions.
+.PHONY: extension-source
+extension-source:
+	@mkdir -p $(DIST_DIR)
+	@rm -f $(DIST_DIR)/mysync-source-$(EXT_VERSION).zip
+	zip -qr $(DIST_DIR)/mysync-source-$(EXT_VERSION).zip \
+		BUILDING.md LICENSE THIRD-PARTY-LICENSES.txt \
+		extension/src extension/shared extension/icons extension/scripts \
+		extension/manifest.json extension/manifest.chrome.json extension/manifest.firefox.json \
+		extension/package.json extension/package-lock.json extension/webpack.config.js \
+		-x 'extension/node_modules/*' 'extension/dist-chrome/*' 'extension/dist-firefox/*'
+	@echo "Packaged dist/mysync-source-$(EXT_VERSION).zip"
 
-.PHONY: test-server
+# --- Test / lint ---------------------------------------------------------
+.PHONY: test test-server test-extension
+test: test-server test-extension
 test-server:
-	@echo "Running Go server tests..."
-	cd $(SERVER_DIR) && go test -v ./...
-
-.PHONY: test-integration
-test-integration:
-	@echo "Running integration tests..."
-	cd $(SERVER_DIR)/tests && go test -v .
-
-.PHONY: test-extension
+	cd $(SERVER_DIR) && $(GO) test ./...
 test-extension:
-	@echo "Extension has no automated tests yet — load ./extension unpacked and test manually."
-	@echo "See the top-level README's 'Testing the Features' section for the manual test plan."
+	cd $(EXTENSION_DIR) && npm ci && npm test
 
-.PHONY: benchmark
-benchmark:
-	@echo "Running benchmarks..."
-	cd $(SERVER_DIR) && go test -bench=. ./...
-	cd $(SERVER_DIR)/tests && go test -bench=. .
+.PHONY: lint lint-server lint-extension format
+lint: lint-server lint-extension
+lint-server:
+	cd $(SERVER_DIR) && $(GO) vet ./...
+	@test -z "$$(cd $(SERVER_DIR) && gofmt -l .)" || { echo "gofmt drift:"; cd $(SERVER_DIR) && gofmt -l .; exit 1; }
+lint-extension:
+	cd $(EXTENSION_DIR) && npm ci && npm run version:check && npm run build:firefox && npx addons-linter dist-firefox
+format:
+	cd $(SERVER_DIR) && gofmt -w .
 
-# Development targets
-.PHONY: dev
-dev:
-	@echo "Starting development environment..."
-	docker-compose -f docker-compose.dev.yml up --build
-
-.PHONY: dev-server
+# --- Dev / Docker --------------------------------------------------------
+.PHONY: dev dev-server
+dev: dev-server
 dev-server:
-	@echo "Starting development server..."
-	cd $(SERVER_DIR) && go run ./cmd
+	cd $(SERVER_DIR) && $(GO) run ./cmd
 
-.PHONY: dev-extension
-dev-extension:
-	@echo "Extension does not need a watch/build process for development."
-	@echo "Load the ./extension folder unpacked in your browser and click"
-	@echo "Reload on the extension card after each edit."
-
-# Docker targets
-.PHONY: docker
+.PHONY: docker docker-run docker-stop docker-logs
 docker:
-	@echo "Building Docker image..."
 	docker build --build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) -t mysync-server:$(VERSION) ./$(SERVER_DIR)
 	docker tag mysync-server:$(VERSION) mysync-server:latest
-
-.PHONY: docker-run
 docker-run:
-	@echo "Running with Docker Compose..."
-	VERSION=$(VERSION) COMMIT=$(COMMIT) docker-compose up -d --build
-
-.PHONY: docker-stop
+	VERSION=$(VERSION) COMMIT=$(COMMIT) docker compose up -d --build
 docker-stop:
-	@echo "Stopping Docker containers..."
-	docker-compose down
-
-.PHONY: docker-logs
+	docker compose down
 docker-logs:
-	@echo "Viewing Docker logs..."
-	docker-compose logs -f
+	docker compose logs -f
 
-# Deployment targets
-.PHONY: deploy
-deploy: test build
-	@echo "Deploying to production..."
-	@echo "Make sure to set your environment variables first!"
-	VERSION=$(VERSION) COMMIT=$(COMMIT) docker-compose -f docker-compose.prod.yml up -d --build
-
-.PHONY: deploy-server
-deploy-server: test-server server
-	@echo "Deploying server binary..."
-	# Copy binary to deployment location
-	# Add your deployment commands here
-
-# Code quality targets
-.PHONY: lint
-lint: lint-server lint-extension
-
-.PHONY: lint-server
-lint-server:
-	@echo "Linting Go code..."
-	cd $(SERVER_DIR) && go vet ./...
-	cd $(SERVER_DIR) && golangci-lint run || echo "golangci-lint not installed, skipping"
-
-.PHONY: lint-extension
-lint-extension:
-	@echo "Extension linter is not configured. Skipping."
-
-.PHONY: format
-format: format-server format-extension
-
-.PHONY: format-server
-format-server:
-	@echo "Formatting Go code..."
-	cd $(SERVER_DIR) && go fmt ./...
-
-.PHONY: format-extension
-format-extension:
-	@echo "Extension formatter is not configured. Skipping."
-
-# Database targets
-.PHONY: db-migrate
+# --- Database ------------------------------------------------------------
+.PHONY: db-migrate db-backup db-reset
 db-migrate:
-	@echo "Running database migrations..."
-	cd $(SERVER_DIR) && go run ./cmd migrate
-
-.PHONY: db-reset
+	cd $(SERVER_DIR) && $(GO) run ./cmd migrate up
+db-backup:
+	cd $(SERVER_DIR) && $(GO) run ./cmd backup
 db-reset:
-	@echo "Resetting database..."
-	$(RM) $(SERVER_DIR)/data/mysync.db*
+	@echo "This DELETES the local database at $(SERVER_DIR)/data/mysync.db"
+	@printf "Type 'yes' to continue: "; read ans; [ "$$ans" = yes ] || { echo Aborted; exit 1; }
+	rm -f $(SERVER_DIR)/data/mysync.db $(SERVER_DIR)/data/mysync.db-wal $(SERVER_DIR)/data/mysync.db-shm
 	$(MAKE) db-migrate
 
-# Cleanup targets
-.PHONY: clean
-clean: clean-server clean-extension clean-docker
-
-.PHONY: clean-server
+# --- Clean (never data by default) ---------------------------------------
+.PHONY: clean clean-server clean-extension clean-data clean-docker clean-docker-volumes
+clean: clean-server clean-extension
+	rm -rf $(DIST_DIR)
 clean-server:
-	@echo "Cleaning server artifacts..."
-	$(RM) $(SERVER_DIR)/$(BINARY_NAME)$(BINARY_EXT)
-	$(RM) $(SERVER_DIR)/data
-
-.PHONY: clean-extension
+	rm -f $(SERVER_DIR)/$(BINARY_NAME) $(SERVER_DIR)/$(BINARY_NAME).exe
 clean-extension:
-	@echo "Cleaning extension artifacts..."
-	$(RM) $(EXTENSION_DIR)/dist
-	$(RM) $(EXTENSION_DIR)/node_modules
-
-.PHONY: clean-docker
+	rm -rf $(EXTENSION_DIR)/dist-chrome $(EXTENSION_DIR)/dist-firefox $(EXTENSION_DIR)/dist
+# Explicit danger targets: data and volumes only on request + confirmation.
+clean-data:
+	@echo "This DELETES $(SERVER_DIR)/data (the local database)."
+	@printf "Type 'yes' to continue: "; read ans; [ "$$ans" = yes ] || { echo Aborted; exit 1; }
+	rm -rf $(SERVER_DIR)/data
 clean-docker:
-	@echo "Cleaning Docker artifacts..."
-	docker-compose down -v --remove-orphans || true
-	docker image prune -f || true
+	docker compose down --remove-orphans || true
+clean-docker-volumes:
+	@echo "This DELETES the mysync-data Docker volume (the production database)."
+	@printf "Type 'yes' to continue: "; read ans; [ "$$ans" = yes ] || { echo Aborted; exit 1; }
+	docker compose down -v --remove-orphans
 
-.PHONY: clean-all
-clean-all: clean
-	@echo "Deep cleaning..."
-	$(RM) $(DIST_DIR)
-	docker system prune -f || true
-
-# Utility targets
-.PHONY: deps
-deps: deps-server
-	@echo "Extension has no runtime dependencies; npm is only needed for release packaging."
-
-.PHONY: deps-server
+# --- Deps / secrets / release --------------------------------------------
+.PHONY: deps deps-server deps-extension generate-secrets release version ci
+deps: deps-server deps-extension
 deps-server:
-	@echo "Installing Go dependencies..."
-	cd $(SERVER_DIR) && go mod download && go mod tidy
-
-.PHONY: deps-extension
+	cd $(SERVER_DIR) && $(GO) mod download
 deps-extension:
-	@echo "Installing extension packaging dependencies (for release builds)..."
-	cd $(EXTENSION_DIR) && npm install
-
-.PHONY: update-deps
-update-deps: update-deps-server
-
-.PHONY: update-deps-server
-update-deps-server:
-	@echo "Updating Go dependencies..."
-	cd $(SERVER_DIR) && go get -u ./... && go mod tidy
-
-# Security targets
-.PHONY: security-check
-security-check:
-	@echo "Running security checks..."
-	cd $(SERVER_DIR) && gosec ./... || echo "gosec not installed, skipping"
-	cd $(EXTENSION_DIR) && npm audit || echo "skip — extension has no runtime npm deps"
-
-.PHONY: generate-secrets
+	cd $(EXTENSION_DIR) && npm ci
 generate-secrets:
-	@echo "Generating secure secrets..."
-	@echo "JWT_SECRET=$$(openssl rand -hex 32)" > .env.secrets
-	@echo "Database password: $$(openssl rand -hex 16)"
-	@echo "Secrets written to .env.secrets"
-
-# Documentation targets
-.PHONY: docs
-docs:
-	@echo "Generating documentation..."
-	cd $(SERVER_DIR) && godoc -http=:6060 &
-	@echo "Go docs available at http://localhost:6060"
-
-# Release targets
-.PHONY: release
-release: clean test build extension-package
-	@echo "Creating release $(VERSION)..."
-	$(MKDIR) $(DIST_DIR)
-	$(COPY) $(SERVER_DIR)/$(BINARY_NAME)$(BINARY_EXT) $(DIST_DIR)/
-	$(COPY) README.md $(DIST_DIR)/
-	$(COPY) DEPLOYMENT.md $(DIST_DIR)/
-	$(COPY) docker-compose.yml $(DIST_DIR)/
-	$(COPY) .env.example $(DIST_DIR)/
-	@echo "Release $(VERSION) created in $(DIST_DIR)/"
-
-.PHONY: version
+	@test ! -e .env.secrets || { echo ".env.secrets already exists; refusing to overwrite"; exit 1; }
+	@printf 'JWT_SECRET=%s\n' "$$(openssl rand -hex 32)" > .env.secrets
+	@chmod 600 .env.secrets
+	@echo "Wrote .env.secrets (gitignored). Copy JWT_SECRET into your .env."
+release: test extension-package extension-source server-all
+	cd $(DIST_DIR) && sha256sum mysync-* > SHA256SUMS && cat SHA256SUMS
+	@echo "Release $(VERSION) artifacts in $(DIST_DIR)/"
 version:
 	@echo $(VERSION)
+ci: lint test extension-package
 
-# Health check targets
-.PHONY: health-check
+.PHONY: health-check metrics
 health-check:
-	@echo "Running health checks..."
-	curl -f http://localhost:8787/healthz || echo "Server not responding"
-
-.PHONY: metrics
+	curl -f http://localhost:8787/healthz
 metrics:
-	@echo "Fetching metrics..."
-	curl http://localhost:8787/metrics || echo "Metrics not available"
-
-# Development environment setup
-.PHONY: setup-dev
-setup-dev:
-	@echo "Setting up development environment..."
-	$(MAKE) deps
-	$(MAKE) generate-secrets
-	@echo "Development environment ready!"
-	@echo "1. Copy .env.example to .env and configure"
-	@echo "2. Run 'make dev' to start development servers"
-
-# CI/CD targets
-.PHONY: ci
-ci: deps lint test build
-
-.PHONY: pre-commit
-pre-commit: format lint test
-
-# Install git hooks
-.PHONY: install-hooks
-install-hooks:
-	@echo "Installing git hooks..."
-	echo "#!/bin/sh" > .git/hooks/pre-commit
-	echo "make pre-commit" >> .git/hooks/pre-commit
-	chmod +x .git/hooks/pre-commit
-	@echo "Git hooks installed"
+	curl -f http://localhost:8787/metrics

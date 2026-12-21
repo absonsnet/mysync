@@ -77,9 +77,9 @@ card to see the change. No watch process, no build step.
 Only needed for Chrome Web Store / Firefox AMO submissions.
 
 ```bash
-npm install                # one-time, installs webpack + copy plugin
-npm run build:chrome       # minified Chrome zip contents → ./dist
-npm run build:firefox      # minified Firefox zip contents → ./dist
+npm ci                     # one-time, installs webpack + copy plugin from lockfile
+npm run build:chrome       # minified Chrome zip contents → ./dist-chrome
+npm run build:firefox      # minified Firefox zip contents → ./dist-firefox
 ```
 
 Webpack's job here is limited to: swap the manifest, copy static files, and
@@ -88,7 +88,7 @@ support ES2020+ natively) and no module bundling (source uses none).
 
 ## Requirements
 
-- Chrome 109+ or Firefox 109+ (Manifest V3 support)
+- Chrome 116+ or Firefox 140+ (manifest minimum versions)
 - A running MySync server (see the [top-level README](../README.md) for
   how to start one locally)
 

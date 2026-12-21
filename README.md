@@ -3,8 +3,8 @@
 > Sync tabs, bookmarks, and browsing history across Chrome and Firefox browsers with a self-hosted server
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
-[![Go Version](https://img.shields.io/badge/Go-1.21+-blue.svg)](https://golang.org)
-[![Node Version](https://img.shields.io/badge/Node-18+-green.svg)](https://nodejs.org)
+[![Go Version](https://img.shields.io/badge/Go-1.25+-blue.svg)](https://golang.org)
+[![Node Version](https://img.shields.io/badge/Node-20+-green.svg)](https://nodejs.org)
 [![Docker](https://img.shields.io/badge/Docker-Ready-blue.svg)](https://www.docker.com/)
 
 > **⚠ Beta — This software is still in active development and testing.
@@ -51,7 +51,7 @@ CLI invite token, no SMTP required.
 
 | Tool | Version | Required for |
 |---|---|---|
-| **Go** | 1.21+ | Server. Uses `modernc.org/sqlite` so **no CGO/gcc is required**. |
+| **Go** | 1.25+ | Server. Uses `modernc.org/sqlite` so **no CGO/gcc is required**. |
 | **Node.js** | 18+ | *Only* needed to produce minified Web Store / AMO release zips. **Not required for development or testing.** |
 | **Docker** | any | *Optional*, for production `docker-compose` deploys. |
 
@@ -72,7 +72,7 @@ Get a running server and extension in under 5 minutes.
 winget install --id GoLang.Go -e
 # If Go is already installed but not on PATH for the current session:
 $env:PATH += ";C:\Program Files\Go\bin"
-go version  # should print go1.21+ 
+go version  # should print go1.25+ 
 ```
 
 **macOS:**
@@ -231,7 +231,7 @@ All settings are environment variables (see `.env.example` for the full list):
 | Variable | Default | Purpose |
 |---|---|---|
 | `SERVER_ADDRESS` | `:8787` | Listen address |
-| `DATABASE_URL` | `./data/mysync.db` | SQLite path (or `postgres://...`) |
+| `DATABASE_URL` | `./data/mysync.db` | SQLite database file path (SQLite only; no PostgreSQL support) |
 | `JWT_SECRET` | *(required, 32+ chars recommended; <32 warns, <16 refuses)* | Signs device JWTs |
 | `DOMAIN` | — | Public hostname, used in magic-link URLs |
 | `ALLOWED_ORIGINS` | *(empty)* | Extra CORS origins (comma-separated). Browser-extension origins are always allowed; empty does **not** mean allow-all. A literal `*` is ignored outside dev mode (with a startup warning) |
@@ -248,15 +248,16 @@ All settings are environment variables (see `.env.example` for the full list):
 ## Packaging for Release
 
 ```bash
-cd extension
-npm install                  # one-time, pulls webpack + copy plugin
-npm run build:chrome         # → extension/dist/ (Chrome build, minified)
-npm run build:firefox        # → extension/dist/ (Firefox build, minified)
+make extension-package   # dist/mysync-chrome-<version>.zip + mysync-firefox-<version>.zip
+make extension-source    # dist/mysync-source-<version>.zip (AMO source submission)
+make release             # tests + zips + server binaries + SHA256SUMS in dist/
 ```
 
-Webpack copies the target manifest, HTML, CSS, and shared scripts, then minifies
-each JS file. There's no babel, TypeScript, or module bundling — the source has
-no `import`/`require()`.
+Version source of truth is `extension/package.json` (currently 1.3.0);
+`npm run version:sync` writes it into all manifests and the lockfile, and
+CI fails on drift. Git tags are unified `vX.Y.Z` for server + extension.
+Chrome and Firefox build into separate `extension/dist-chrome/` and
+`extension/dist-firefox/` directories. See BUILDING.md.
 
 ## Production Deployment
 
@@ -264,7 +265,8 @@ no `import`/`require()`.
 
 ```bash
 cp .env.example .env         # set real JWT_SECRET, DOMAIN, SMTP (optional)
-docker-compose up -d         # server only (configure your own Nginx proxy for HTTPS)
+docker compose up -d         # binds 127.0.0.1:8787; put nginx in front for HTTPS
+                             # (sample config: deploy/nginx-mysync.conf)
 ```
 
 ---
