@@ -92,7 +92,7 @@ Repository → Settings → Secrets and variables → Actions:
 | Secret | Used by | Where it comes from |
 |--------|---------|---------------------|
 | `CHROME_PUBLISHER_ID` | extension | Chrome Web Store Developer Dashboard → Account → Publisher settings (UUID) |
-| `CHROME_EXTENSION_ID` | extension | the item ID, `gchmpngkapdgokockccpofapiacnafbi` |
+| `CHROME_EXTENSION_ID` | extension | the item ID, `madkfoojcgjaiblgnleeepodmoaofldh` |
 | `CHROME_CLIENT_ID` | extension | Google Cloud OAuth client (Chrome Web Store API enabled) |
 | `CHROME_CLIENT_SECRET` | extension | same OAuth client |
 | `CHROME_REFRESH_TOKEN` | extension | OAuth consent flow for scope `https://www.googleapis.com/auth/chromewebstore`; consent screen must be in **Production** or the token expires in 7 days |
