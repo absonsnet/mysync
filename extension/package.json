@@ -8,6 +8,7 @@
     "build:chrome": "webpack --mode=production --env target=chrome",
     "build:firefox": "webpack --mode=production --env target=firefox",
     "test": "jest",
+    "test:coverage": "jest --coverage",
     "version:sync": "node scripts/sync-version.js",
     "version:check": "node scripts/sync-version.js --check",
     "lint:firefox": "npm run build:firefox && addons-linter dist-firefox"

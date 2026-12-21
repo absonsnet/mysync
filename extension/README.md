@@ -1,119 +1,161 @@
-# Cross-Browser Tab Sync — Extension
+# MySync — Browser Extension
 
-Browser extension that syncs tabs between Chrome and Firefox via a self-hosted
-Go server. Manifest V3 for both browsers.
+Manifest V3 extension that syncs tabs, bookmarks, and browsing history
+between Chrome and Firefox via a MySync server you choose. For server setup
+and the full picture see the [top-level README](../README.md); this file
+covers extension-specific details.
 
-> **For full setup (server + extension) see the [top-level README](../README.md).**
-> This file covers extension-specific details only.
+## Requirements
 
-## Loading for development (no build step required)
+- Chrome / Chromium 116+ or Firefox 140+ (Firefox for Android 142+) —
+  these are the manifest minimum versions.
+- A reachable MySync server (self-hosted, or an instance you trust). The
+  extension has no built-in/default server; you enter the server URL at
+  pairing time.
+- Node.js 20+ only for packaging and tests. Loading unpacked needs no
+  build step and no `npm install`.
 
-The source tree in this folder is already a loadable unpacked extension. No
-`npm install`, no webpack, no `dist/`.
+## Loading for development (no build step)
 
-### Firefox
-
-The default `manifest.json` is already the Firefox manifest, so load directly:
-
-1. `about:debugging` → **This Firefox** → **Load Temporary Add-on...**
-2. Select `extension/manifest.json`
+The source tree in this folder is a loadable unpacked extension.
 
 ### Chrome / Edge / Brave
 
-Chrome requires the service-worker manifest, so swap it first:
+`manifest.json` in this folder **is the Chrome manifest** (identical to
+`manifest.chrome.json`).
 
-```powershell
-# From repo root, PowerShell
-Copy-Item extension\manifest.chrome.json extension\manifest.json -Force
-```
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. **Load unpacked** → select this `extension/` folder.
 
-or
+### Firefox
 
-```bash
-# From repo root, bash
-cp extension/manifest.chrome.json extension/manifest.json
-```
+The Firefox manifest is `manifest.firefox.json` — do not load
+`manifest.json` into Firefox; it is the Chrome (service-worker) manifest.
 
-Then load unpacked from `chrome://extensions`.
+1. Open `about:debugging#/runtime/this-firefox`.
+2. **Load Temporary Add-on…** → select `extension/manifest.firefox.json`.
 
-Restore the Firefox manifest with `git checkout -- extension/manifest.json`.
+Temporary add-ons disappear on Firefox restart. For daily use, install the
+published AMO build or a signed package from `make extension-package`.
+
+Edit any `.js` file and hit **Reload** on the extension card — there is no
+watcher or bundler in the dev path. Webpack is used only to produce the
+minified store packages.
 
 ## Source layout
 
 ```
 extension/
-├── manifest.json             Firefox manifest (background scripts, no offscreen)
-├── manifest.chrome.json      Chrome manifest (service worker, offscreen)
-├── manifest.firefox.json     Firefox manifest (same as manifest.json)
-├── shared/                   Shared modules loaded by both pages and SW
-│   ├── api-client.js         HTTP client (magic-link, pairing, invite, revoke, ...)
-│   └── storage.js            chrome.storage wrapper
+├── manifest.json             Chrome manifest (service worker + offscreen)
+├── manifest.chrome.json      Same Chrome manifest (packaging source)
+├── manifest.firefox.json     Firefox manifest (event page, no offscreen)
+├── shared/                   Loaded in every context, in this order
+│   ├── logger.js             Logging with token/Bearer redaction
+│   ├── policy.js             URL allowlists, remote-tab merge, host-permission
+│   │                         helpers, token-expiry/rotation policy, defaults
+│   ├── api-client.js         HTTP client for the MySync server API
+│   ├── storage.js            chrome.storage.local wrapper + full state reset
+│   ├── tab-favicon.js        Favicon rendering (no third-party fetch)
+│   └── quota-ui.js           Quota display helpers
 ├── src/
-│   ├── background/           Service worker + sync orchestration
-│   │   ├── background.js     Entry point (uses importScripts)
-│   │   ├── sync-manager.js   Snapshot/event upload + 409 retry logic
-│   │   └── tab-manager.js    Chrome tabs API glue
-│   ├── popup/                Toolbar popup UI
-│   ├── options/              Settings page (setup, devices, history)
-│   └── offscreen/            Chrome offscreen doc for persistent WebSocket
-├── package.json              Release-only (webpack for minification)
-├── webpack.config.js         Release-only packaging config
-└── README.md                 This file
+│   ├── background/
+│   │   ├── service-worker.js Chrome entry: importScripts in load order
+│   │   ├── background.js     Orchestrator: listeners, alarms, realtime
+│   │   ├── sync-manager.js   Snapshot/event upload, 409 retry, history sync
+│   │   ├── tab-manager.js    Tab events, coalescing queue, snapshots
+│   │   └── bookmark-manager.js Full-tree bookmark sync + three-way merge
+│   ├── popup/                Toolbar popup (devices' tabs, history, sync)
+│   ├── options/              Settings page (setup, sync, bookmarks, tabs,
+│   │                         history, advanced/diagnostics)
+│   └── offscreen/            Chrome-only document holding the WebSocket
+├── scripts/sync-version.js   Version single-source sync/check
+├── tests/                    Jest suites (setup mock + *.test.js)
+├── package.json              Version source of truth + packaging/test scripts
+└── webpack.config.js         Release packaging (minify + manifest swap)
 ```
 
-## How the scripts load (no bundler involved)
+## How the scripts load
 
-- **Service worker** (`src/background/background.js`) pulls in shared modules
-  with `importScripts('../../shared/api-client.js', ...)` — a standard Web
-  Worker API.
-- **Popup & options pages** use ordinary `<script src="../../shared/...">`
-  tags. No modules, no bundler.
+No modules and no bundler in the source tree; everything is plain scripts
+sharing globals, loaded in a fixed order
+(`logger → policy → api-client → storage → sync-manager → tab-manager →
+bookmark-manager → background`):
 
-This means you can edit any `.js` file and hit **Reload** on the extension
-card to see the change. No watch process, no build step.
+- **Chrome:** the MV3 service worker (`src/background/service-worker.js`)
+  pulls the rest in with `importScripts`.
+- **Firefox:** the MV3 event page lists the same files as ordered
+  `background.scripts` in `manifest.firefox.json`.
+- **Popup/options:** ordinary `<script>` tags for the shared files.
 
-## Producing a release build
+Realtime differs by browser: Chrome holds a WebSocket in an offscreen
+document (the service worker cannot keep a socket open while idle);
+Firefox uses Server-Sent Events from the event page. Both fall back to
+periodic polling.
 
-Only needed for Chrome Web Store / Firefox AMO submissions.
+## Permissions
+
+| Permission | Why |
+|---|---|
+| `tabs` | Read open tabs (URL/title/favicon/window) to sync them and to open other devices' tabs. Incognito tabs are excluded in code. |
+| `bookmarks` | Read and apply the bookmark tree for bookmark sync. |
+| `history` | Read browsing history for history sync; write synced visits back when you ask it to inject them. |
+| `storage` | Store configuration, the device token, sync state, queues, and caches in extension-local storage. |
+| `alarms` | Periodic sync/heartbeat wake-ups (MV3 workers sleep). |
+| `downloads` | Save exports you trigger (history/session JSON, data export) via the browser download flow. |
+| `offscreen` (Chrome only) | Hold the realtime WebSocket in an offscreen document. No page content is read. |
+| Host: `http://localhost/*` | Talk to a locally running MySync server during setup/testing. |
+| Optional host: `https://*/*`, `http://*/*` | **Not granted at install.** At pairing, the extension requests permission for exactly your server's origin (e.g. `https://sync.example.com/*`) — never a wildcard in practice. Declining still lets it try via the server's CORS policy. |
+
+The extension contacts only the server URL you configure (plus opening the
+project GitHub page if you click Help). No analytics, ads, trackers, or
+third-party favicon service. See [../PRIVACY.md](../PRIVACY.md).
+
+## Pairing
+
+Setup tab, three methods (details in the top-level README):
+
+1. **Invite token** — minted by the server operator
+   (`mysync-server invite --email you@example.com`), pasted in. First
+   device, no SMTP needed.
+2. **Pairing code** — an already-paired device generates a 6-digit code
+   (**Generate code (on this device)**); the new browser registers with it.
+   Generation requires the paired device's token; codes expire in
+   15 minutes.
+3. **Email magic-link** — requires SMTP on the server; the emailed token is
+   pasted in. Without SMTP the server fails closed (503). `DEV_MODE=true`
+   servers return the token inline for local testing only.
+
+The options page lists paired devices and can rename or revoke them;
+revocation disconnects that device in real time. **Disconnect this
+device** signs this browser out and clears its local sync state.
+
+## Tests
 
 ```bash
-npm ci                     # one-time, installs webpack + copy plugin from lockfile
-npm run build:chrome       # minified Chrome zip contents → ./dist-chrome
-npm run build:firefox      # minified Firefox zip contents → ./dist-firefox
+npm ci
+npm test                 # jest suites in tests/
+npm run test:coverage    # jest with coverage over shared/ + src/
+npm run version:check    # manifests must match package.json version
 ```
 
-Webpack's job here is limited to: swap the manifest, copy static files, and
-minify each entry. There is no babel transpilation (all target browsers
-support ES2020+ natively) and no module bundling (source uses none).
+Suites cover the bookmark three-way merge and orphan-sweep guards, the tab
+event queue (coalescing, mutex, upload retention), shared policy (URL
+allowlists, remote-device merge, favicon validation, origin patterns),
+storage merge/reset/export semantics, and snapshot signatures.
 
-## Requirements
+## Release packaging
 
-- Chrome 116+ or Firefox 140+ (manifest minimum versions)
-- A running MySync server (see the [top-level README](../README.md) for
-  how to start one locally)
+Only needed for Chrome Web Store / AMO submissions:
 
-## Configuration from the UI
+```bash
+npm ci
+npm run build:chrome     # minified Chrome package contents → dist-chrome/
+npm run build:firefox    # minified Firefox package contents → dist-firefox/
+npm run lint:firefox     # build + addons-linter on dist-firefox/
+```
 
-Open the options page from the extension icon. Three bootstrap methods are
-supported; all live in the **Setup** tab:
-
-1. **Magic-link email** — works with or without SMTP (in `DEV_MODE=true` the
-   server returns the token directly)
-2. **Invite token** — paste a token generated by
-   `mysync-server invite --email you@example.com` on the server
-3. **Pairing code** — entered on a second device after an already-paired
-   device generates a code
-
-The **Devices** tab lists every active device for your account and lets you
-**Revoke** any of them (or **Sign out** on the current device). Revocation is
-propagated in real time over WebSocket/SSE — a revoked device drops back to
-the setup screen within ~1s.
-
-## Current status
-
-- Core sync: ✅
-- Magic-link, pairing code, and invite-token activation: ✅
-- Device revocation with realtime disconnect: ✅
-- Conflict resolution (409 on stale snapshots, drop stale events): ✅
-- WebSocket (Chrome offscreen) and SSE (Firefox) fallbacks: ✅
-- Jest test coverage for the extension itself: ❌ not yet written
+From the repo root, `make extension-package` builds both and writes
+versioned, manifest-verified zips to `dist/`; `make extension-source`
+writes the AMO source zip. `package.json` is the version source of truth —
+bump it there and run `npm run version:sync`. See
+[../BUILDING.md](../BUILDING.md) and [../docs/store/](../docs/store/).

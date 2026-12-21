@@ -1180,6 +1180,13 @@
       // Claim nodes we already hold under different ids *before* anything is
       // created or swept, so a reinstall re-links instead of duplicating.
       await this._adoptByContent(nodes, nativeToUUID, uuidToNative);
+      // The id space as it stood before this apply creates anything. The
+      // orphan sweep below must judge overlap/doomed on this snapshot:
+      // judged on the live map, the server nodes just created (and mapped)
+      // by the loop below count as "overlap", so the zero-overlap guard
+      // could never fire — and with a large server tree the bulk-delete
+      // guard would not fire either, sweeping every pre-existing local.
+      const preApplyMapped = Object.keys(uuidToNative).filter((u) => !isRootUUID(u));
       const depthMemo = new Map();
       // `visiting` breaks parent cycles. The server rejects them now, but a
       // pre-fix database can still hold one and this recursion would not
@@ -1300,11 +1307,16 @@
         }
       }
 
+      // Set when a sweep guard parks a conflict; the final state write
+      // below must carry it through instead of clearing lastError, or the
+      // options UI cannot tell a diverged id space from a plain conflict.
+      let sweepError = null;
       if (deleteOrphans) {
         const serverSet = new Set(nodes.map((x) => x && x.id).filter(Boolean));
         // Roots are always mapped and always present; they'd mask a genuine
-        // divergence, so judge overlap on real content only.
-        const mapped = Object.keys(uuidToNative).filter((u) => !isRootUUID(u));
+        // divergence, so judge overlap on real content only — and on the
+        // pre-apply snapshot, not the map this apply just extended.
+        const mapped = preApplyMapped;
         const overlap = mapped.filter((u) => serverSet.has(u)).length;
 
         // The sweep assumes "mapped locally but absent from the server" means
@@ -1318,8 +1330,9 @@
             'Bookmark orphan sweep aborted: server tree shares no ids with the local map',
             { local: mapped.length, server: serverSet.size }
           );
+          sweepError = 'id_space_diverged';
           await this.storage.setBookmarkSyncState({
-            lastError: 'id_space_diverged',
+            lastError: sweepError,
             pendingConflict: { server_version: version, nodes }
           });
         } else {
@@ -1329,8 +1342,9 @@
           // not a sync, it is an accident — park it for a human instead.
           if (mapped.length >= 10 && doomed.length > mapped.length / 2) {
             logger.warn('Bookmark orphan sweep aborted: would remove', doomed.length, 'of', mapped.length);
+            sweepError = 'bulk_delete_blocked';
             await this.storage.setBookmarkSyncState({
-              lastError: 'bulk_delete_blocked',
+              lastError: sweepError,
               pendingConflict: { server_version: version, nodes }
             });
           } else {
@@ -1375,7 +1389,7 @@
         // version. Without it a merge cannot tell a deletion from an addition.
         lastServerNodes: snapshotNodes(nodes),
         lastSyncedAt: Date.now(),
-        lastError: null,
+        lastError: sweepError,
         localDirty: legacy.changed
       });
       if (legacy.changed) {

@@ -3726,7 +3726,8 @@ class OptionsController {
         text =
           'Nothing on the server matches what is in this browser. That usually means the ' +
           'extension was reinstalled, the server data was cleared, or this is the first sync ' +
-          'against another device. Nothing has been changed or deleted yet — choose which copy to keep.';
+          'against another device. No local bookmarks have been deleted — the deletion sweep was blocked. ' +
+          'Server bookmarks may already have been added to this browser; choose which copy to keep.';
       } else if (st.lastError === 'local_wins_needs_ack') {
         title = 'Confirm overwriting the server';
         text =

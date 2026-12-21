@@ -40,4 +40,6 @@ go test ./...
 ```
 
 Or `make server` / `make server-all` (cross-compiled release binaries)
-from the repo root. See README.md and .env.example for configuration.
+from the repo root. Configuration is documented in the repository README
+and `.env.example` (https://github.com/absonsnet/mysync) — neither is
+needed to reproduce the extension packages above.
