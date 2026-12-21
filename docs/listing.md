@@ -1,8 +1,8 @@
 # Store listing copy — MySync 1.3.0
 
 Copy-paste source for the Chrome Web Store and Firefox AMO listings.
-Privacy policy URL for both stores: link to `PRIVACY.md` in the public
-repo (`https://github.com/absonsnet/mysync/blob/main/PRIVACY.md`) or host
+Privacy policy URL for both stores: link to `docs/PRIVACY.md` in the public
+repo (`https://github.com/absonsnet/mysync/blob/main/docs/PRIVACY.md`) or host
 the same text on absons.net and link that. Homepage:
 `https://github.com/absonsnet/mysync`. Support email: absons.net@gmail.com.
 
@@ -47,7 +47,7 @@ PRIVACY BY DESIGN
   pair — not to all websites.
 • Honest limit: the server stores synced data readable in its database
   (no end-to-end encryption), so only pair with a server whose operator
-  you trust. Full policy: PRIVACY.md in the project repository.
+  you trust. Full policy: docs/PRIVACY.md in the project repository.
 
 PAIRING
 
@@ -111,7 +111,7 @@ between their browsers via a user-configured server.
   collection.
 - Source code submission: the shipped JS is webpack-minified; upload
   `dist/mysync-source-1.3.0.zip` (`make extension-source`) with the
-  submission. `BUILDING.md` inside it reproduces the exact package:
+  submission. `docs/BUILDING.md` inside it reproduces the exact package:
   Node 20+, `npm ci`, `npm run build:firefox`.
 - Reviewer test account: reviewers need a server to pair against. Provide
   in the submission notes either (a) a throwaway account/invite on the
@@ -135,4 +135,4 @@ between their browsers via a user-configured server.
 - Data is transmitted only to the server the user configures; the
   developer does not receive it unless the user pairs with a
   developer-operated instance, in which case it is stored readable in that
-  instance's database as described in PRIVACY.md.
+  instance's database as described in docs/PRIVACY.md.

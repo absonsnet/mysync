@@ -2,7 +2,7 @@
 
 > Extension and server now release separately with automatic store
 > publish / production deploy on tag — see
-> [docs/RELEASING.md](../RELEASING.md). This checklist remains the
+> [docs/RELEASING.md](RELEASING.md). This checklist remains the
 > one-time 1.3.0 sequence (screenshots, listing, first submissions).
 
 Order matters: **server first, then tag, then stores.** The new server is
@@ -25,7 +25,7 @@ security fixes actually bite:
   (extension origins still work). Remove it; leave empty or list exact
   origins.
 - `TRUST_PROXY=true` behind nginx (which must append `X-Forwarded-For` —
-  see `deploy/nginx-mysync.conf`), and the server port must not be
+  see `docs/self-hosting.md`), and the server port must not be
   directly reachable, or rate-limit IPs and the `/metrics` gate can be
   spoofed.
 - SMTP really configured (not `.env.example` placeholders), or email

@@ -1,3 +1,26 @@
+# Self-Hosting MySync
+
+Run your own MySync server and pair your browsers with it. The server is
+a single Go binary (or Docker image) with a SQLite database; TLS is
+terminated at your reverse proxy. See the production deployment section
+of the [README](../README.md) for environment variables, Docker Compose,
+backup/restore, and the security model — read that before trusting an
+instance with your browsing data.
+
+## nginx reverse proxy example
+
+Adjust `server_name` and certificate paths, then set in the server env:
+
+```ini
+TRUST_PROXY=true
+DOMAIN=mysync.example.com
+```
+
+The MySync container/binary must listen on `127.0.0.1:8787` only
+(`docker-compose.yml` does this by default), so the plaintext port is
+never reachable from the network.
+
+```nginx
 # Sample nginx reverse proxy for MySync (TLS terminated at nginx).
 # Adjust server_name and certificate paths, then set in the server env:
 #   TRUST_PROXY=true
@@ -55,3 +78,15 @@ server {
     server_name mysync.example.com;
     return 301 https://$host$request_uri;
 }
+```
+
+Key points the example enforces:
+
+- `X-Forwarded-For` is appended, not replaced, so the server can take the
+  last hop as the real client IP when `TRUST_PROXY=true` (rate limits and
+  the localhost-only `/metrics` gate depend on it).
+- `/realtime/` gets WebSocket upgrade headers, buffering off (Firefox SSE
+  events must not sit in nginx's buffer), and long read/send timeouts.
+- `/metrics` is never proxied publicly.
+- `client_max_body_size 2m` aligns with the server's `MAX_BODY_BYTES`
+  default.

@@ -107,7 +107,7 @@ The extension requests only the permissions it uses: `tabs`, `bookmarks`,
 read), host access to `http://localhost/*` (local server setup), and
 *optional* host access that is requested at pairing time for exactly your
 server's origin — not for all websites. Details:
-[extension/README.md](extension/README.md#permissions).
+[extension.md](extension.md#permissions).
 
 ## Children
 

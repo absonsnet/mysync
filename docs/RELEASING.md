@@ -28,7 +28,7 @@ previous server version.
 ## Extension release (automatic store publish)
 
 1. Bump `extension/package.json`, run `npm run version:sync` in
-   `extension/`, update `CHANGELOG.md`, commit, merge to `main`.
+   `extension/`, update `docs/CHANGELOG.md`, commit, merge to `main`.
 2. Tag and push:
 
    ```bash
@@ -48,7 +48,7 @@ tag; bump to a fresh patch version instead.
 
 ## Server release (automatic production deploy)
 
-1. Merge the tested server change to `main`, update `CHANGELOG.md`.
+1. Merge the tested server change to `main`, update `docs/CHANGELOG.md`.
 2. Tag and push:
 
    ```bash
