@@ -1170,7 +1170,7 @@ class PopupController {
   }
 
   openHelp() {
-    ext.tabs.create({ url: 'https://github.com/mysync/extension/wiki', active: true });
+    ext.tabs.create({ url: 'https://github.com/absonsnet/mysync', active: true });
     window.close();
   }
 

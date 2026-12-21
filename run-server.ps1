@@ -11,13 +11,13 @@ Write-Host "Starting MySync server..." -ForegroundColor Cyan
 
 # Ensure Go is installed
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-  Write-Error "Go is not installed or not in PATH. Install Go 1.21+ and reopen PowerShell."
+  Write-Error "Go is not installed or not in PATH. Install Go 1.25+ and reopen PowerShell."
 }
 
 # Ensure modules are enabled
 go env -w GO111MODULE=on | Out-Null
 
-# Require Go 1.21+ for modernc.org/sqlite
+# Require Go 1.25+ (go.mod directive)
 $versionLine = (go version) 2>$null
 if (-not $versionLine) {
   Write-Error "Go is not installed or not in PATH."
@@ -25,8 +25,8 @@ if (-not $versionLine) {
 if ($versionLine -match "go([0-9]+)\.([0-9]+)") {
   $major = [int]$Matches[1]
   $minor = [int]$Matches[2]
-  if ($major -lt 1 -or ($major -eq 1 -and $minor -lt 21)) {
-    Write-Error "Go 1.21+ is required. Detected: $versionLine"
+  if ($major -lt 1 -or ($major -eq 1 -and $minor -lt 25)) {
+    Write-Error "Go 1.25+ is required. Detected: $versionLine"
   }
 }
 
@@ -39,8 +39,11 @@ if (-not (Test-Path $envFile)) {
   if (Test-Path $exampleFile) {
     Write-Host "No .env found - creating from .env.example with a generated JWT_SECRET..." -ForegroundColor Yellow
     $example = Get-Content $exampleFile -Raw
-    # Generate a 48-character hex secret
-    $secret = -join ((1..48) | ForEach-Object { '{0:x2}' -f (Get-Random -Minimum 0 -Maximum 256) })
+    # Generate a 64-character hex secret (32 random bytes) with a CSPRNG.
+    # Get-Random is not cryptographically secure; never use it for secrets.
+    $bytes = New-Object byte[] 32
+    [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+    $secret = -join ($bytes | ForEach-Object { '{0:x2}' -f $_ })
     $example = $example -replace 'JWT_SECRET=your-super-secret-jwt-key-minimum-32-characters-long', "JWT_SECRET=$secret"
     # Uncomment localhost dev lines for convenience
     $example = $example -replace '# DOMAIN=localhost:8787', 'DOMAIN=localhost:8787'

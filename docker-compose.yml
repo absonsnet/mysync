@@ -1,43 +1,45 @@
 services:
-  # MySync Server
   mysync-server:
     build:
       context: ./server
       dockerfile: Dockerfile
       args:
-        # Populated from git by the Makefile docker targets (or an .env / shell
-        # export). Fall back to a dev version when not supplied so the build
-        # never fails.
         VERSION: ${VERSION:-v0.0.0-dev}
         COMMIT: ${COMMIT:-unknown}
     container_name: mysync-server
     restart: unless-stopped
     environment:
+      # Fixed inside the container; map a different host port below if needed.
       - SERVER_ADDRESS=:8787
       - DATABASE_URL=/app/data/mysync.db
-      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET must be set}
+      # Required: set a strong secret (32+ chars) in .env. Rotating it
+      # unpairs every device.
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required - set it in .env}
+      - DOMAIN=${DOMAIN:-}
+      - BOOTSTRAP_EMAIL=${BOOTSTRAP_EMAIL:-admin@localhost}
       - QUOTA_LIMIT_MB=${QUOTA_LIMIT_MB:-100}
       - TOKEN_TTL=${TOKEN_TTL:-720h}
+      - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-120}
+      - MAX_BODY_BYTES=${MAX_BODY_BYTES:-2097152}
+      # Extension origins are always allowed; list exact extra origins only.
+      # A literal * is ignored outside dev mode (startup warning).
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      # Behind nginx: TRUST_PROXY=true and nginx must append X-Forwarded-For
+      # (see deploy/nginx-mysync.conf). DEV_MODE must stay false in public.
+      - TRUST_PROXY=${TRUST_PROXY:-false}
+      - DEV_MODE=${DEV_MODE:-false}
       - SMTP_HOST=${SMTP_HOST:-}
       - SMTP_PORT=${SMTP_PORT:-587}
       - SMTP_USERNAME=${SMTP_USERNAME:-}
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - SMTP_FROM=${SMTP_FROM:-noreply@localhost}
-      # Empty is fine: extension origins are always allowed. A literal *
-      # is ignored outside dev mode (startup warning).
-      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
-      - DOMAIN=${DOMAIN:-}
-      - BOOTSTRAP_EMAIL=${BOOTSTRAP_EMAIL:-admin@localhost}
-      # Behind nginx: set TRUST_PROXY=true in .env and have nginx append
-      # X-Forwarded-For. DEV_MODE must stay false on a public server.
-      - TRUST_PROXY=${TRUST_PROXY:-false}
-      - DEV_MODE=${DEV_MODE:-false}
     volumes:
       - mysync-data:/app/data
     ports:
-      - "8787:8787"
-    networks:
-      - mysync-network
+      # Localhost only by default: terminate TLS at nginx (or another
+      # reverse proxy) and proxy to 127.0.0.1:8787. Do not publish the
+      # plaintext API port publicly.
+      - "127.0.0.1:8787:8787"
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8787/healthz"]
       interval: 30s
@@ -48,7 +50,3 @@ services:
 volumes:
   mysync-data:
     driver: local
-
-networks:
-  mysync-network:
-    driver: bridge

@@ -54,6 +54,19 @@ func main() {
 		log.Println("WARNING: DEV_MODE=true — dev instant-login is exposed on /auth/magic-link. Never run this on a public server.")
 	}
 
+	// backup/help need no JWT secret: dispatch them before Validate so an
+	// operator can snapshot the DB even with a broken/rotated env.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "backup":
+			runBackup(cfg, os.Args[2:])
+			return
+		case "-h", "--help", "help":
+			printUsage()
+			return
+		}
+	}
+
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("Invalid configuration: %v", err)
 	}
@@ -73,9 +86,6 @@ func main() {
 			return
 		case "serve", "run":
 			// Fall through to normal server startup below.
-		case "-h", "--help", "help":
-			printUsage()
-			return
 		default:
 			fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n", os.Args[1])
 			printUsage()
@@ -241,6 +251,36 @@ func runInvite(cfg *config.Config, args []string) {
 	fmt.Println("The recipient pastes it into the extension's \"Invite token\" field to activate.")
 }
 
+// runBackup snapshots the SQLite database with VACUUM INTO (safe while
+// the server runs; includes WAL content). Restore: stop the server,
+// replace the database file with the backup, delete any -wal/-shm
+// sidecar files next to it, then start the server.
+func runBackup(cfg *config.Config, args []string) {
+	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+	out := fs.String("out", "", "Destination file (default: mysync-backup-<timestamp>.db in the current directory)")
+	if err := fs.Parse(args); err != nil {
+		log.Fatalf("backup: %v", err)
+	}
+	dest := *out
+	if dest == "" && fs.NArg() > 0 {
+		dest = fs.Arg(0)
+	}
+	if dest == "" {
+		dest = fmt.Sprintf("mysync-backup-%s.db", time.Now().Format("20060102-150405"))
+	}
+	db, err := storage.NewDB(cfg.DatabaseURL)
+	if err != nil {
+		log.Fatalf("backup: open db: %v", err)
+	}
+	defer db.Close()
+	if err := storage.Backup(db, dest); err != nil {
+		log.Fatalf("backup: %v", err)
+	}
+	fmt.Printf("Backup written to %s\n", dest)
+	fmt.Println("Restore: stop the server, replace the database file with this backup,")
+	fmt.Println("delete any -wal/-shm files beside it, then start the server.")
+}
+
 // printStartupBanner writes a friendly, scannable banner to stderr so the
 // operator immediately sees the listen URL, database path, and (on first
 // boot) the invite token needed to pair the very first device.
@@ -371,6 +411,10 @@ func printUsage() {
 	fmt.Println("  mysync-server migrate status Print schema/database status")
 	fmt.Println("  mysync-server invite --email <addr> [--ttl 24h]")
 	fmt.Println("                                    Mint a one-time invite token (no SMTP needed)")
+	fmt.Println("  mysync-server backup [--out <file>]")
+	fmt.Println("                                    Snapshot the database (VACUUM INTO; safe while running).")
+	fmt.Println("                                    Restore: stop server, replace DB file with backup,")
+	fmt.Println("                                    delete -wal/-shm sidecars, start server")
 	fmt.Println("  mysync-server unpair-all [--yes]")
 	fmt.Println("                                    Revoke all devices (asks first; then restart → bootstrap invite)")
 	fmt.Println("  mysync-server help           Show this message")
