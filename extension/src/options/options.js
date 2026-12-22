@@ -117,6 +117,8 @@ class OptionsController {
       syncInterval: document.getElementById('syncInterval'),
       enableRealtime: document.getElementById('enableRealtime'),
       manualSyncBtn: document.getElementById('manualSyncBtn'),
+      removeDuplicatesBtn: document.getElementById('removeDuplicatesBtn'),
+      openAccountBtn: document.getElementById('openAccountBtn'),
       syncStatusText: document.getElementById('syncStatusText'),
       syncQueuedEvents: document.getElementById('syncQueuedEvents'),
       syncLastTime: document.getElementById('syncLastTime'),
@@ -571,6 +573,8 @@ class OptionsController {
       this.clearHistoryTabFocus();
     });
     this.elements.manualSyncBtn?.addEventListener('click', () => this.performManualSync());
+    this.elements.removeDuplicatesBtn?.addEventListener('click', () => this.openServerAccountPage('#duplicates'));
+    this.elements.openAccountBtn?.addEventListener('click', () => this.openServerAccountPage(''));
     this.elements.refreshDevicesBtn?.addEventListener('click', () => this.updateDeviceList());
     this.elements.refreshQuotaBtn?.addEventListener('click', () => this.updateQuotaPanel({ force: true }));
     this.elements.clearHistoryBtn?.addEventListener('click', () => this.clearHistory());
@@ -3181,6 +3185,27 @@ class OptionsController {
       saveAs: true
     });
     URL.revokeObjectURL(url);
+  }
+
+  // Opens the server account page (devices + duplicate-bookmark removal).
+  // The dedupe entry goes through /login?next= so the #duplicates landing
+  // survives the email sign-in round trip; already-signed-in users are
+  // redirected straight there by the server.
+  async openServerAccountPage(fragment) {
+    const config = await this.storage.getConfig();
+    const raw = (this.elements.serverUrl?.value || config.serverUrl || '').trim().replace(/\/+$/, '');
+    let url;
+    try {
+      url = new URL(raw);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('bad scheme');
+    } catch (_) {
+      this.showNotification('Set a valid server URL first, then open the account page.');
+      return;
+    }
+    const target = fragment
+      ? `${url.origin}/login?next=${encodeURIComponent('/account' + fragment)}`
+      : `${url.origin}/account`;
+    await ext.tabs.create({ url: target });
   }
 
   async performManualSync() {

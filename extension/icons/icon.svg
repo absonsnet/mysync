@@ -1,5 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="6" fill="#4a90d9"/>
-  <rect x="9" y="14" width="14" height="10" rx="2" fill="none" stroke="white" stroke-width="2"/>
-  <path d="M12 14v-3a4 4 0 0 1 8 0v3" fill="none" stroke="white" stroke-width="2" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- MySync icon: blue folder with white circular sync arrows.
+       Matches the shipped icon-*.png set. -->
+  <path d="M8 22a8 8 0 0 1 8-8h34l10 12h52a8 8 0 0 1 8 8v8H8z" fill="#5b9bd5"/>
+  <path d="M8 42a10 10 0 0 1 10-10h92a10 10 0 0 1 10 10v62a10 10 0 0 1-10 10H18a10 10 0 0 1-10-10z" fill="#4a90d9"/>
+  <path d="M64 52a22 22 0 0 1 19 11" fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round"/>
+  <path d="M86 48l-1 17-16-6z" fill="#fff"/>
+  <path d="M64 96a22 22 0 0 1-19-11" fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round"/>
+  <path d="M42 100l1-17 16 6z" fill="#fff"/>
 </svg>

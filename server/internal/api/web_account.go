@@ -11,6 +11,7 @@ import (
 	"html"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -179,10 +180,23 @@ func noticeHTML(msg string) string {
 
 // --- Sign-in ---
 
+// safeNext whitelists post-sign-in landing paths. Only the account page
+// (optionally at the duplicates section) is allowed, so the parameter can
+// never become an open redirect.
+func safeNext(next string) string {
+	switch next {
+	case "/account", "/account#duplicates":
+		return next
+	default:
+		return "/account"
+	}
+}
+
 // loginPage handles GET /login.
 func (r *Router) loginPage(w http.ResponseWriter, req *http.Request) {
+	next := safeNext(req.URL.Query().Get("next"))
 	if r.webSessionUser(req) != "" {
-		http.Redirect(w, req, "/account", http.StatusSeeOther)
+		http.Redirect(w, req, next, http.StatusSeeOther)
 		return
 	}
 	csrf := r.ensureCSRFCookie(w, req)
@@ -198,11 +212,12 @@ so the account page can't be opened. Ask the server operator to set up SMTP.</di
 		body += fmt.Sprintf(`
 <form method="post" action="/login" class="actions">
 <input type="hidden" name="csrf" value="%s">
+<input type="hidden" name="next" value="%s">
 <label class="field">Email address
 <input type="email" name="email" required autocomplete="email" placeholder="you@example.com">
 </label>
 <button class="btn" type="submit">Email me a sign-in link</button>
-</form>`, html.EscapeString(csrf))
+</form>`, html.EscapeString(csrf), html.EscapeString(next))
 	}
 	body += `<div class="footer"><a href="/">Back to the MySync server page</a> · MySync by ABSONS Technologies</div>`
 	writePage(w, http.StatusOK, "MySync — sign in", body)
@@ -236,7 +251,7 @@ func (r *Router) loginRequest(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		r.setWebSessionCookie(w, req, token, expires)
-		http.Redirect(w, req, "/account", http.StatusSeeOther)
+		http.Redirect(w, req, safeNext(req.FormValue("next")), http.StatusSeeOther)
 		return
 	}
 
@@ -259,7 +274,7 @@ func (r *Router) loginRequest(w http.ResponseWriter, req *http.Request) {
 		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Sign-in failed. Try again."))
 		return
 	}
-	link := r.buildURL(req, "/login/verify", token)
+	link := r.buildURL(req, "/login/verify", token) + "&next=" + url.QueryEscape(safeNext(req.FormValue("next")))
 	if err := r.mailer.SendWebLoginLink(email, link); err != nil {
 		// No recipient address in logs.
 		log.Printf("send web login email: %v", err)
@@ -290,13 +305,14 @@ a browser.</p>
 <form method="post" action="/login/verify" class="actions">
 <input type="hidden" name="csrf" value="%s">
 <input type="hidden" name="token" value="%s">
+<input type="hidden" name="next" value="%s">
 <button class="btn" type="submit">Sign in</button>
 </form>
 <p class="note">Opening this page did not use the link. If you did not
 request this email, you can ignore it.</p>
 <div class="footer">MySync by ABSONS Technologies</div>`,
 		html.EscapeString(serverOrigin(req)),
-		html.EscapeString(csrf), html.EscapeString(token))
+		html.EscapeString(csrf), html.EscapeString(token), html.EscapeString(safeNext(req.URL.Query().Get("next"))))
 	writePage(w, http.StatusOK, "MySync — finish signing in", body)
 }
 
@@ -322,7 +338,7 @@ func (r *Router) loginVerify(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.setWebSessionCookie(w, req, token, expires)
-	http.Redirect(w, req, "/account", http.StatusSeeOther)
+	http.Redirect(w, req, safeNext(req.FormValue("next")), http.StatusSeeOther)
 }
 
 // logout handles POST /account/logout.
@@ -410,7 +426,7 @@ func (r *Router) accountPage(w http.ResponseWriter, req *http.Request) {
 	fmt.Fprintf(&b, `<p class="note">%d nodes · %d folders · %d bookmarks</p>`,
 		len(nodes), folders, bookmarks)
 
-	b.WriteString(`<h2>Duplicate bookmarks</h2>`)
+	b.WriteString(`<h2 id="duplicates">Duplicate bookmarks</h2>`)
 	switch {
 	case plan.Abort:
 		fmt.Fprintf(&b, `<p class="note">Exact duplicates would remove more than half of `+
