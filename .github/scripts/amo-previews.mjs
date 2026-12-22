@@ -33,31 +33,34 @@ process.on('unhandledRejection', (e) => {
   console.error(`::error::AMO preview sync failed: ${e && e.message ? e.message : e}`);
   process.exit(1);
 });
-const captions = JSON.parse(fs.readFileSync('store-assets/captions.json', 'utf8'));
-const existing = await api('GET', `/addons/addon/${enc}/previews/`);
-const old = existing.results || [];
-console.log(`Existing previews: ${old.length}`);
-for (const p of old) {
-  await api('DELETE', `/addons/addon/${enc}/previews/${p.id}/`);
-  console.log(`Deleted preview ${p.id}`);
-}
-let position = 0;
-for (const item of captions) {
-  const file = path.join('store-assets/screenshots', item.file);
-  const form = new FormData();
-  form.append('image', new Blob([fs.readFileSync(file)], { type: 'image/png' }), item.file);
-  form.append('position', String(position));
-  const created = await api('POST', `/addons/addon/${enc}/previews/`, form, true);
-  console.log(`Uploaded ${item.file} as preview ${created.id} at position ${position}`);
-  if (item.caption) {
-    await api('PATCH', `/addons/addon/${enc}/previews/${created.id}/`,
-      { caption: { 'en-US': item.caption } });
-    console.log(`Caption set: ${item.caption}`);
+async function main() {
+  const captions = JSON.parse(fs.readFileSync('store-assets/captions.json', 'utf8'));
+  const existing = await api('GET', `/addons/addon/${enc}/previews/`);
+  const old = existing.results || [];
+  console.log(`Existing previews: ${old.length}`);
+  for (const p of old) {
+    await api('DELETE', `/addons/addon/${enc}/previews/${p.id}/`);
+    console.log(`Deleted preview ${p.id}`);
   }
-  position++;
+  let position = 0;
+  for (const item of captions) {
+    const file = path.join('store-assets/screenshots', item.file);
+    const form = new FormData();
+    form.append('image', new Blob([fs.readFileSync(file)], { type: 'image/png' }), item.file);
+    form.append('position', String(position));
+    const created = await api('POST', `/addons/addon/${enc}/previews/`, form, true);
+    console.log(`Uploaded ${item.file} as preview ${created.id} at position ${position}`);
+    if (item.caption) {
+      await api('PATCH', `/addons/addon/${enc}/previews/${created.id}/`,
+        { caption: { 'en-US': item.caption } });
+      console.log(`Caption set: ${item.caption}`);
+    }
+    position++;
+  }
+  const after = await api('GET', `/addons/addon/${enc}/previews/`);
+  console.log(`Done. Previews now: ${(after.results || []).length}`);
+  if ((after.results || []).length !== captions.length) {
+    console.error('Preview count mismatch after sync'); process.exit(1);
+  }
 }
-const after = await api('GET', `/addons/addon/${enc}/previews/`);
-console.log(`Done. Previews now: ${(after.results || []).length}`);
-if ((after.results || []).length !== captions.length) {
-  console.error('Preview count mismatch after sync'); process.exit(1);
-}
+main().catch((e)=>{ console.error(`::error::AMO preview sync failed: ${e&&e.message?e.message:e}`); process.exit(1); });
