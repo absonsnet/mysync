@@ -1,6 +1,8 @@
 package api
 
 import (
+	_ "embed"
+	"encoding/base64"
 	"fmt"
 	"html"
 	"net/http"
@@ -14,9 +16,18 @@ import (
 // no trackers — matching the project's privacy stance. The only script is
 // the copy button on the sign-in page, and the page works without it.
 
-const logoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="44" height="44" aria-hidden="true"><rect width="32" height="32" rx="6" fill="#4a90d9"/><rect x="9" y="14" width="14" height="10" rx="2" fill="none" stroke="white" stroke-width="2"/><path d="M12 14v-3a4 4 0 0 1 8 0v3" fill="none" stroke="white" stroke-width="2" stroke-linecap="round"/></svg>`
+// The real MySync icon (blue folder, white sync arrows), embedded from
+// the same PNG the extension ships — keep server/internal/api/icon-128.png
+// in sync with extension/icons/icon-128.png.
+//
+//go:embed icon-128.png
+var iconPNG []byte
 
-const faviconDataURI = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%234a90d9'/%3E%3Crect x='9' y='14' width='14' height='10' rx='2' fill='none' stroke='white' stroke-width='2'/%3E%3Cpath d='M12 14v-3a4 4 0 0 1 8 0v3' fill='none' stroke='white' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E"
+var iconDataURI = "data:image/png;base64," + base64.StdEncoding.EncodeToString(iconPNG)
+
+var logoSVG = `<img src="` + iconDataURI + `" width="56" height="56" alt="MySync icon">`
+
+var faviconDataURI = iconDataURI
 
 const pageCSS = `
 :root{--bg:#f4f6f9;--card:#fff;--text:#1a2332;--muted:#5b6b7f;--accent:#4a90d9;--accent-dark:#3573b8;--border:#dde4ec;--ok:#1f9d63;--danger:#c0392b;--warn-bg:#fdf3e3;--warn-text:#7a5410}

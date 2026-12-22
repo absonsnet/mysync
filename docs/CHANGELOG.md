@@ -5,6 +5,21 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
+## [1.4.0] — 2026-12-22
+
+Joint extension + server release (one combined GitHub Release).
+
+- Extension settings gain "Remove duplicate bookmarks" and "Open server
+  account page" buttons (Sync section), opening the server account page
+  — the duplicates entry lands on the Duplicate bookmarks section and
+  survives the email sign-in round trip (`/login?next=`, whitelisted).
+- Server pages show the real MySync icon (blue folder, sync arrows)
+  instead of a placeholder lock; `extension/icons/icon.svg` redrawn to
+  match the shipped PNGs.
+- Store screenshots (extension popup/options, server landing/account)
+  in `store-assets/`; Firefox AMO previews sync automatically from
+  them on extension release or `store-assets/**` changes.
+
 ## [Server 1.3.2 / Extension 1.3.1] — 2026-12-22
 
 - Server account page: sign in from the landing page with an emailed
