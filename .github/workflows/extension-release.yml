@@ -68,11 +68,11 @@ jobs:
         with:
           name: extension-packages
           path: dist
-      - uses: softprops/action-gh-release@v2
-        with:
-          name: Extension v${{ needs.build.outputs.version }}
-          files: dist/*
-          generate_release_notes: true
+      - uses: actions/checkout@v4
+      - name: Publish GitHub Release (combined when both sides share the version)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release.sh extension "${{ needs.build.outputs.version }}" 
 
   chrome:
     name: Publish to Chrome Web Store

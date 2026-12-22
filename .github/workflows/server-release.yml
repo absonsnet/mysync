@@ -61,11 +61,11 @@ jobs:
         with:
           name: server-binaries
           path: dist
-      - uses: softprops/action-gh-release@v2
-        with:
-          name: Server v${{ needs.build.outputs.version }}
-          files: dist/*
-          generate_release_notes: true
+      - uses: actions/checkout@v4
+      - name: Publish GitHub Release (combined when both sides share the version)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release.sh server "${{ needs.build.outputs.version }}" 
 
   deploy:
     name: Deploy to production
