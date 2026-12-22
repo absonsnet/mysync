@@ -57,11 +57,11 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: server-binaries
           path: dist
-      - uses: actions/checkout@v4
       - name: Publish GitHub Release (combined when both sides share the version)
         env:
           GH_TOKEN: ${{ github.token }}

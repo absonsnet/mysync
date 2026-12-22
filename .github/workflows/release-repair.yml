@@ -1,0 +1,36 @@
+name: Release Repair (server assets)
+
+# One-off repair: server-v1.4.0 release job created the release but its
+# asset upload failed (checkout after artifact download wiped dist/).
+# Rebuilds server binaries at the tag and uploads them via release.sh,
+# which now sees both v1.4.0 tags and targets the combined release.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-repair.yml']
+
+permissions:
+  contents: write
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: server-v1.4.0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build server binaries
+        run: |
+          make server-all
+          cd dist && sha256sum mysync-server-* > SHA256SUMS && cat SHA256SUMS
+      - name: Upload server assets to combined release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release.sh server 1.4.0
