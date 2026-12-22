@@ -1,8 +1,15 @@
 # Releasing MySync
 
-Extension and server are released **separately**, on independent version
+Extension and server can be released **separately**, on independent version
 numbers. Publishing one never publishes or deploys the other, so untested
 work on `main` cannot ride along with a critical release of either side.
+The independence is about control, not presentation: when both sides ship
+together **with the same version number**, they share one combined
+"MySync vX.Y.Z" GitHub Release page (both asset sets, unified notes) —
+whichever workflow finishes second appends to the release the first
+created. A single-side release keeps its distinct "Extension vX" /
+"Server vX" title. So for a joint release, bump both sides to the same
+number and push both tags.
 
 ## Versioning
 
