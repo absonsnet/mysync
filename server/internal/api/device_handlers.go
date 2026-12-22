@@ -15,24 +15,25 @@ import (
 	"github.com/gorilla/mux"
 )
 
-// refreshDeviceToken handles POST /devices/refresh-token. Authenticated
-// with the current device token; mints a replacement for the same
-// user/device and revokes the presented token atomically, so a leaked or
-// ageing token can be rotated without re-pairing. Returns
-// {device_token, device_id, expires_at (RFC3339)}. The old token is dead
-// the moment this succeeds — including for realtime revalidation, so
-// clients should reconnect streams with the new token.
+// refreshDeviceToken handles POST /devices/refresh-token. The presented
+// device token may be valid (rotation) or expired-but-not-revoked (heal:
+// an idle browser recovers without re-pairing). This route sits outside
+// the auth middleware for exactly that reason; RefreshDeviceToken itself
+// verifies signature, device state and revocation before minting a
+// replacement for the same user/device and revoking the presented token
+// atomically. Returns {device_token, device_id, expires_at (RFC3339)}.
+// The old token is dead the moment this succeeds — including for
+// realtime revalidation, so clients should reconnect streams with the
+// new token. Failures carry device_token_expired / device_revoked /
+// device_token_invalid codes; only revoked/invalid require re-pairing.
 func (r *Router) refreshDeviceToken(w http.ResponseWriter, req *http.Request) {
-	userID := getUserID(req.Context())
-	deviceID := getDeviceID(req.Context())
-	oldToken := getDeviceToken(req.Context())
-	if userID == "" || deviceID == "" || oldToken == "" {
-		writeSimpleUnauthorized(w, "Authorization header required")
+	parts := strings.SplitN(req.Header.Get("Authorization"), " ", 2)
+	if len(parts) != 2 || parts[0] != "Bearer" || strings.TrimSpace(parts[1]) == "" {
+		writeCodedUnauthorized(w, "device_token_invalid", "Authorization header required")
 		return
 	}
-	response, err := r.authService.RotateDeviceToken(userID, deviceID, oldToken)
+	response, err := r.authService.RefreshDeviceToken(strings.TrimSpace(parts[1]))
 	if err != nil {
-		// Revoked device / already-rotated token racing this request.
 		writeDeviceAuthFailure(w, err)
 		return
 	}

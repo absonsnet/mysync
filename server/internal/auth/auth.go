@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -27,6 +28,22 @@ const lastSeenThrottleInterval = 5 * time.Second
 // once the map grows past this size loses nothing; without a bound, every
 // device that ever authenticated left a permanent entry.
 const maxLastSeenEntries = 1024
+
+// Device-token failure classes. The API layer maps these to stable client
+// codes (device_token_expired / device_revoked / device_token_invalid) so
+// the extension can tell "heal by refreshing" from "re-pair required"
+// instead of treating every 401 alike. Wrap, never replace, these errors.
+var (
+	// ErrTokenExpired: signature valid, device still active, but the JWT
+	// expiry has passed. Healable via RefreshDeviceToken.
+	ErrTokenExpired = errors.New("device token expired")
+	// ErrTokenRevoked: the token, or its device, was revoked (rotation,
+	// device removal, unpair-all) or superseded by a newer token.
+	ErrTokenRevoked = errors.New("token has been revoked")
+	// ErrTokenInvalid: malformed, bad signature, wrong type, or claims
+	// that do not reference a device token this server issued.
+	ErrTokenInvalid = errors.New("invalid token")
+)
 
 // Service handles authentication operations
 type Service struct {
@@ -274,31 +291,35 @@ func (s *Service) consumeTokenAndCreateDevice(token, tokenType, deviceName, brow
 }
 
 // cleanupAuthTokensTx deletes dead auth_tokens rows in bounded batches:
-// expired rows of any type, and revoked rows older than a week. Deleting a
-// revoked/expired device-token row is safe — a missing row is treated as
-// revoked by isTokenRevoked, and an expired JWT fails expiry anyway. Run on
-// every mint so the table cannot grow without bound; failures are the
-// caller's to treat as best-effort or fatal.
+// expired single-use rows (magic/invite/pairing), and revoked rows older
+// than a week. Expired DEVICE rows are kept while not revoked: they are
+// the record that an expired-but-not-revoked token may heal via
+// RefreshDeviceToken, and deleting one on another device's mint used to
+// silently unpair idle browsers. Growth stays bounded because rotation
+// revokes the superseded row, which then ages out here. Run on every
+// mint; failures are the caller's to treat as best-effort or fatal.
 func cleanupAuthTokensTx(tx *sql.Tx, now time.Time) error {
 	// Evaluated in Go, not SQL: stored timestamps carry mixed timezone
 	// offsets (server-local vs UTC), so lexical or SQLite time-function
 	// comparison misjudges expiry on non-UTC hosts. Bounded batch of the
 	// oldest rows; called on every mint, so the table drains steadily.
-	rows, err := tx.Query(`SELECT id, expires_at, created_at, revoked
+	rows, err := tx.Query(`SELECT id, type, expires_at, created_at, revoked
 		FROM auth_tokens ORDER BY created_at ASC LIMIT 1000`)
 	if err != nil {
 		return err
 	}
 	var dead []string
 	for rows.Next() {
-		var id string
+		var id, tokenType string
 		var expires, created time.Time
 		var revoked bool
-		if err := rows.Scan(&id, &expires, &created, &revoked); err != nil {
+		if err := rows.Scan(&id, &tokenType, &expires, &created, &revoked); err != nil {
 			rows.Close()
 			return err
 		}
-		if !expires.After(now) || (revoked && created.Before(now.Add(-7*24*time.Hour))) {
+		expiredSingleUse := tokenType != "device" && !expires.After(now)
+		revokedOld := revoked && created.Before(now.Add(-7*24*time.Hour))
+		if expiredSingleUse || revokedOld {
 			dead = append(dead, id)
 		}
 	}
@@ -402,43 +423,120 @@ func (s *Service) DevLogin(email, deviceName, browser string) (*models.ActivateR
 	}, nil
 }
 
-// ValidateDeviceToken validates a device JWT token. In addition to signature
-// + expiry checks, we require that the backing device still exists and has
-// not been revoked. This lets `DELETE /devices/{id}` invalidate every token
-// for a device in O(1) without maintaining a large token blacklist.
-func (s *Service) ValidateDeviceToken(tokenString string) (*Claims, error) {
-	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
+// parseDeviceToken verifies the JWT signature and shape. Expiry is
+// reported separately (expired=true, err=nil): the jwt library verifies
+// the signature before claim validation, so an expired result still
+// proves this server issued the token — the basis for healing. Every
+// other failure is ErrTokenInvalid.
+func (s *Service) parseDeviceToken(tokenString string) (claims *Claims, expired bool, err error) {
+	token, parseErr := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (interface{}, error) {
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
 		return []byte(s.config.JWTSecret), nil
-	}, jwt.WithValidMethods([]string{"HS256"}))
+	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
 
-	if err != nil {
-		return nil, fmt.Errorf("invalid token: %w", err)
+	if token == nil {
+		// Not even three dot-separated parts.
+		return nil, false, fmt.Errorf("%w: malformed token", ErrTokenInvalid)
 	}
-
 	claims, ok := token.Claims.(*Claims)
-	if !ok || !token.Valid {
-		return nil, fmt.Errorf("invalid token claims")
+	if !ok || claims == nil {
+		return nil, false, fmt.Errorf("%w: invalid token claims", ErrTokenInvalid)
 	}
-
-	// Check if this specific token was revoked (e.g. rotated).
-	tokenHash := hashToken(tokenString)
-	if revoked, err := s.isTokenRevoked(tokenHash); err != nil {
-		return nil, fmt.Errorf("failed to check token status: %w", err)
-	} else if revoked {
-		return nil, fmt.Errorf("token has been revoked")
+	if parseErr != nil {
+		if errors.Is(parseErr, jwt.ErrTokenExpired) {
+			expired = true
+		} else {
+			return nil, false, fmt.Errorf("%w: %v", ErrTokenInvalid, parseErr)
+		}
+	} else if !token.Valid {
+		return nil, false, fmt.Errorf("%w: invalid token claims", ErrTokenInvalid)
 	}
+	if claims.Type != "device" || claims.UserID == "" || claims.DeviceID == "" ||
+		claims.ExpiresAt == nil || claims.IssuedAt == nil {
+		return nil, false, fmt.Errorf("%w: not a device token", ErrTokenInvalid)
+	}
+	return claims, expired, nil
+}
 
-	// Check if the device itself is revoked or deleted.  The claims must
-	// reference an existing, non-revoked device.
-	if claims.DeviceID != "" {
-		if err := s.checkDeviceActive(claims.DeviceID, claims.UserID); err != nil {
-			return nil, err
+// tokenRowState classifies the auth_tokens record for a presented device
+// token. query is s.db or a transaction. Rules:
+//   - a live (non-revoked) row for this hash: usable (subject to expiry).
+//   - rows exist but all revoked: ErrTokenRevoked.
+//   - no row and token not expired: ErrTokenRevoked (never issued here,
+//     or its record aged out after revocation).
+//   - no row and token expired: healable ONLY when no newer device token
+//     was issued for the device after this one. Older servers deleted
+//     expired device rows on mint, so a missing row alone cannot mean
+//     revoked for an expired token; a newer row means this token was
+//     superseded by rotation and must stay dead.
+type rowQuerier interface {
+	QueryRow(query string, args ...interface{}) *sql.Row
+	Query(query string, args ...interface{}) (*sql.Rows, error)
+}
+
+func tokenRowState(query rowQuerier, claims *Claims, tokenHash string, expired bool) error {
+	var live, total int
+	if err := query.QueryRow(
+		`SELECT COALESCE(SUM(CASE WHEN revoked = FALSE THEN 1 ELSE 0 END), 0), COUNT(*)
+		 FROM auth_tokens WHERE token_hash = ? AND type = 'device'`, tokenHash,
+	).Scan(&live, &total); err != nil {
+		return fmt.Errorf("failed to check token status: %w", err)
+	}
+	if live > 0 {
+		return nil
+	}
+	if total > 0 || !expired {
+		return ErrTokenRevoked
+	}
+	// Expired with no record: superseded if a different device token for
+	// this device was created after this token was issued. Row timestamps
+	// are compared in Go (mixed timezone offsets; see cleanup).
+	rows, err := query.Query(
+		`SELECT created_at FROM auth_tokens
+		 WHERE device_id = ? AND user_id = ? AND type = 'device' AND token_hash != ?`,
+		claims.DeviceID, claims.UserID, tokenHash)
+	if err != nil {
+		return fmt.Errorf("failed to check token status: %w", err)
+	}
+	defer rows.Close()
+	issuedAt := claims.IssuedAt.Time
+	for rows.Next() {
+		var created time.Time
+		if err := rows.Scan(&created); err != nil {
+			return fmt.Errorf("failed to check token status: %w", err)
+		}
+		if created.After(issuedAt) {
+			return ErrTokenRevoked
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("failed to check token status: %w", err)
+	}
+	return nil
+}
 
+// ValidateDeviceToken validates a device JWT token. In addition to signature
+// + expiry checks, we require that the backing device still exists and has
+// not been revoked. This lets `DELETE /devices/{id}` invalidate every token
+// for a device in O(1) without maintaining a large token blacklist.
+// Failures wrap ErrTokenExpired / ErrTokenRevoked / ErrTokenInvalid;
+// revocation wins over expiry so a revoked device is never told to heal.
+func (s *Service) ValidateDeviceToken(tokenString string) (*Claims, error) {
+	claims, expired, err := s.parseDeviceToken(tokenString)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkDeviceActive(claims.DeviceID, claims.UserID); err != nil {
+		return nil, err
+	}
+	if err := tokenRowState(s.db, claims, hashToken(tokenString), expired); err != nil {
+		return nil, err
+	}
+	if expired {
+		return nil, ErrTokenExpired
+	}
 	return claims, nil
 }
 
@@ -451,13 +549,13 @@ func (s *Service) checkDeviceActive(deviceID, userID string) error {
 		deviceID, userID,
 	).Scan(&revokedAt)
 	if err == sql.ErrNoRows {
-		return fmt.Errorf("device no longer exists")
+		return fmt.Errorf("%w: device no longer exists", ErrTokenRevoked)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to check device status: %w", err)
 	}
 	if revokedAt.Valid {
-		return fmt.Errorf("device has been revoked")
+		return fmt.Errorf("%w: device has been revoked", ErrTokenRevoked)
 	}
 	return nil
 }
@@ -654,7 +752,13 @@ func (s *Service) createDevice(device *models.Device) error {
 }
 
 func (s *Service) generateDeviceToken(userID, deviceID string) (string, time.Time, error) {
-	expiresAt := time.Now().Add(s.config.TokenTTL)
+	ttl := s.config.TokenTTL
+	if ttl <= 0 {
+		// Direct-constructed configs (tests, embeddings) may leave TTL
+		// unset; never mint an already-expired token.
+		ttl = config.DefaultTokenTTL
+	}
+	expiresAt := time.Now().Add(ttl)
 	claims := &Claims{
 		UserID:   userID,
 		DeviceID: deviceID,
@@ -696,28 +800,37 @@ func (s *Service) storeDeviceToken(token *models.AuthToken) error {
 	return tx.Commit()
 }
 
-func (s *Service) isTokenRevoked(tokenHash string) (bool, error) {
-	// A token is live only if a non-revoked row exists for its hash. A
-	// missing row (never issued, or cleaned up after expiry/revocation)
-	// counts as revoked. Counting live rows instead of reading an
-	// arbitrary row keeps legacy duplicate-hash rows (identical JWTs
-	// minted in the same second, before jti) from revoking each other.
-	var live int
-	err := s.db.QueryRow(
-		`SELECT COUNT(*) FROM auth_tokens WHERE token_hash = ? AND revoked = FALSE`, tokenHash,
-	).Scan(&live)
+// RefreshDeviceToken rotates a device token, healing an expired one:
+// the presented token may be valid or expired-but-not-revoked (signature
+// verified, device still active, not superseded — see tokenRowState).
+// Either way a fresh long-lived token is minted for the same user/device
+// and the presented token is revoked atomically, so a leaked or ageing
+// token can be replaced without re-pairing, and an idle browser whose
+// token lapsed while it was closed recovers on its next run instead of
+// silently stopping sync. Revoked/invalid tokens get the matching
+// sentinel error; the client must re-pair.
+func (s *Service) RefreshDeviceToken(oldToken string) (*models.RefreshTokenResponse, error) {
+	claims, expired, err := s.parseDeviceToken(oldToken)
 	if err != nil {
-		return true, err
+		return nil, err
 	}
-	return live == 0, nil
+	return s.rotateDeviceToken(claims, oldToken, expired)
 }
 
-// RotateDeviceToken mints a fresh device JWT for the same user/device and
-// revokes the presented token, atomically: either the old token is dead and
-// the new one stored, or nothing changes. The caller must already have
-// authenticated the old token; this re-checks device state inside the
-// transaction so a device revoked concurrently cannot refresh.
+// RotateDeviceToken is RefreshDeviceToken for callers that already
+// authenticated the token and know the expected user/device.
 func (s *Service) RotateDeviceToken(userID, deviceID, oldToken string) (*models.RefreshTokenResponse, error) {
+	claims, expired, err := s.parseDeviceToken(oldToken)
+	if err != nil {
+		return nil, err
+	}
+	if claims.UserID != userID || claims.DeviceID != deviceID {
+		return nil, fmt.Errorf("%w: token does not match device", ErrTokenInvalid)
+	}
+	return s.rotateDeviceToken(claims, oldToken, expired)
+}
+
+func (s *Service) rotateDeviceToken(claims *Claims, oldToken string, expired bool) (*models.RefreshTokenResponse, error) {
 	now := time.Now()
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -725,42 +838,64 @@ func (s *Service) RotateDeviceToken(userID, deviceID, oldToken string) (*models.
 	}
 	defer tx.Rollback()
 
+	// Re-check inside the transaction so a device revoked concurrently
+	// cannot refresh or heal.
 	var revokedAt sql.NullTime
 	err = tx.QueryRow(
-		`SELECT revoked_at FROM devices WHERE id = ? AND user_id = ?`, deviceID, userID,
+		`SELECT revoked_at FROM devices WHERE id = ? AND user_id = ?`,
+		claims.DeviceID, claims.UserID,
 	).Scan(&revokedAt)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("device no longer exists")
+		return nil, fmt.Errorf("%w: device no longer exists", ErrTokenRevoked)
 	}
 	if err != nil {
 		return nil, err
 	}
 	if revokedAt.Valid {
-		return nil, fmt.Errorf("device has been revoked")
+		return nil, fmt.Errorf("%w: device has been revoked", ErrTokenRevoked)
+	}
+	if err := tokenRowState(tx, claims, hashToken(oldToken), expired); err != nil {
+		return nil, err
 	}
 
 	res, err := tx.Exec(
 		`UPDATE auth_tokens SET revoked = TRUE
 		 WHERE token_hash = ? AND device_id = ? AND user_id = ? AND type = 'device' AND revoked = FALSE`,
-		hashToken(oldToken), deviceID, userID,
+		hashToken(oldToken), claims.DeviceID, claims.UserID,
 	)
 	if err != nil {
 		return nil, err
 	}
-	if rows, _ := res.RowsAffected(); rows != 1 {
-		return nil, fmt.Errorf("token has been revoked")
+	if rows, _ := res.RowsAffected(); rows == 0 {
+		// Expired token whose record an older server cleaned up (the only
+		// way to reach here; tokenRowState rejected every other missing
+		// row). Leave a revoked tombstone so this exact token can never
+		// heal twice, even after the replacement row ages out.
+		if _, err := tx.Exec(
+			`INSERT INTO auth_tokens (id, user_id, device_id, type, token_hash, expires_at, created_at, revoked)
+			 VALUES (?, ?, ?, 'device', ?, ?, ?, TRUE)`,
+			uuid.New().String(), claims.UserID, claims.DeviceID,
+			hashToken(oldToken), claims.ExpiresAt.Time, now,
+		); err != nil {
+			return nil, fmt.Errorf("failed to tombstone healed token: %w", err)
+		}
 	}
 
-	deviceToken, expiresAt, err := s.generateDeviceToken(userID, deviceID)
+	deviceToken, expiresAt, err := s.generateDeviceToken(claims.UserID, claims.DeviceID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate device token: %w", err)
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO auth_tokens (id, user_id, device_id, type, token_hash, expires_at, created_at, revoked)
 		 VALUES (?, ?, ?, 'device', ?, ?, ?, FALSE)`,
-		uuid.New().String(), userID, deviceID, hashToken(deviceToken), expiresAt, now,
+		uuid.New().String(), claims.UserID, claims.DeviceID, hashToken(deviceToken), expiresAt, now,
 	); err != nil {
 		return nil, fmt.Errorf("failed to store device token: %w", err)
+	}
+	if _, err := tx.Exec(
+		`UPDATE devices SET last_seen_at = ? WHERE id = ?`, now, claims.DeviceID,
+	); err != nil {
+		return nil, err
 	}
 	_ = cleanupAuthTokensTx(tx, now)
 
@@ -769,7 +904,7 @@ func (s *Service) RotateDeviceToken(userID, deviceID, oldToken string) (*models.
 	}
 	return &models.RefreshTokenResponse{
 		DeviceToken: deviceToken,
-		DeviceID:    deviceID,
+		DeviceID:    claims.DeviceID,
 		ExpiresAt:   expiresAt.UTC().Format(time.RFC3339),
 	}, nil
 }

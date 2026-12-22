@@ -9,6 +9,15 @@ import (
 	"time"
 )
 
+// DefaultTokenTTL is the device-token lifetime when TOKEN_TTL is unset:
+// about ten years. A paired browser is a long-lived credential the user
+// revokes explicitly; a 30-day expiry silently unpaired idle browsers
+// (the extension can only rotate while it runs). Operators who want a
+// shorter lifetime set TOKEN_TTL (a Go duration, e.g. 720h) — the
+// extension rotates before expiry and can heal an expired-but-not-revoked
+// token via POST /devices/refresh-token either way.
+const DefaultTokenTTL = 10 * 365 * 24 * time.Hour
+
 // Config holds all configuration for the server
 type Config struct {
 	ServerAddress  string
@@ -62,13 +71,21 @@ func Load() (*Config, error) {
 		SMTPFrom:           getEnv("SMTP_FROM", "noreply@localhost"),
 		JWTSecret:          getEnv("JWT_SECRET", ""),
 		QuotaLimitMB:       getEnvInt64("QUOTA_LIMIT_MB", 100),
-		TokenTTL:           getEnvDuration("TOKEN_TTL", 24*time.Hour*30),
+		TokenTTL:           getEnvDuration("TOKEN_TTL", DefaultTokenTTL),
 		AllowedOrigins:     getEnvSlice("ALLOWED_ORIGINS", []string{}),
 		DevMode:            getEnvBool("DEV_MODE", false),
 		TrustProxy:         getEnvBool("TRUST_PROXY", false),
 		MaxBodyBytes:       getEnvInt64("MAX_BODY_BYTES", 2*1024*1024),
 		RateLimitPerMinute: getEnvInt("RATE_LIMIT_PER_MINUTE", 120),
 		BootstrapEmail:     strings.ToLower(strings.TrimSpace(getEnv("BOOTSTRAP_EMAIL", "admin@localhost"))),
+	}
+
+	if config.TokenTTL <= 0 {
+		// A zero/negative TTL mints already-expired tokens and would put
+		// every client into a heal loop. Treat it as a typo and fall back
+		// to the default rather than crash-looping the deployment.
+		log.Printf("WARNING: TOKEN_TTL=%v is not positive; using default %v", config.TokenTTL, DefaultTokenTTL)
+		config.TokenTTL = DefaultTokenTTL
 	}
 
 	return config, nil

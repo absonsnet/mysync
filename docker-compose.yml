@@ -18,7 +18,7 @@ services:
       - DOMAIN=${DOMAIN:-}
       - BOOTSTRAP_EMAIL=${BOOTSTRAP_EMAIL:-admin@localhost}
       - QUOTA_LIMIT_MB=${QUOTA_LIMIT_MB:-100}
-      - TOKEN_TTL=${TOKEN_TTL:-720h}
+      - TOKEN_TTL=${TOKEN_TTL:-87600h}
       - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-120}
       - MAX_BODY_BYTES=${MAX_BODY_BYTES:-2097152}
       # Extension origins are always allowed; list exact extra origins only.

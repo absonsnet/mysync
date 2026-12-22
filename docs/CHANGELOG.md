@@ -5,6 +5,15 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
+## [Unreleased]
+
+- Device tokens now live ~10 years by default (`TOKEN_TTL` still
+  overrides). An expired-but-not-revoked token heals via
+  `POST /devices/refresh-token` instead of silently unpairing an idle
+  browser; auth failures carry distinct `device_token_expired` /
+  `device_revoked` / `device_token_invalid` codes, and the extension
+  shows an honest re-pair state instead of "Connected" when authed calls
+  fail. Popup device list scrolls correctly and shows zero-tab devices.
 ## [Server 1.3.1] — 2026-12-22
 
 - Human front door: branded landing page at `/` (status, store links,
