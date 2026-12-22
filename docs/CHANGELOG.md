@@ -7,6 +7,21 @@ Changelog.
 
 ## [Unreleased]
 
+- Server account page: sign in from the landing page with an emailed
+  link (separate credential from device pairing — it cannot pair a
+  browser, and device tokens cannot open it) to see paired devices,
+  revoke them, and check bookmark counts. Duplicate-bookmark cleanup
+  runs server-side from the account page: exact duplicates (same
+  folder, normalised URL and title; identical folders merged
+  recursively) are previewed, then removed on confirm with a
+  downloadable JSON backup; same-URL copies in other folders or under
+  other titles are only reported. Removals are tombstoned — `GET
+  /bookmarks` carries an additive `tombstones` array and stale pushes
+  have tombstoned nodes stripped — so browsers drop their copies
+  instead of resurrecting duplicates. Requires SMTP for sign-in
+  (DEV_MODE signs in directly); a plan removing over half the tree
+  refuses to run.
+
 - Device tokens now live ~10 years by default (`TOKEN_TTL` still
   overrides). An expired-but-not-revoked token heals via
   `POST /devices/refresh-token` instead of silently unpairing an idle

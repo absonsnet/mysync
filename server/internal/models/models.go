@@ -190,6 +190,11 @@ type BookmarkNode struct {
 type BookmarksResponse struct {
 	Version int64          `json:"version"`
 	Nodes   []BookmarkNode `json:"nodes"`
+	// Tombstones is additive: ids removed by a server-side dedupe run.
+	// Clients drop local copies (and descendants) instead of pushing
+	// them back. Always present (possibly empty) so clients can tell
+	// "server knows tombstones, none for you" from an older server.
+	Tombstones []string `json:"tombstones"`
 }
 
 // BookmarksPutRequest replaces the entire tree when base_version matches.
@@ -209,7 +214,10 @@ type BookmarksConflictResponse struct {
 	ServerVersion int64          `json:"server_version"`
 	BaseVersion   int64          `json:"base_version"`
 	Nodes         []BookmarkNode `json:"nodes"`
-	Hint          string         `json:"hint,omitempty"`
+	// Tombstones mirrors BookmarksResponse: a client merging from a
+	// conflict needs the same do-not-resurrect list as a plain GET.
+	Tombstones []string `json:"tombstones"`
+	Hint       string   `json:"hint,omitempty"`
 }
 
 // HistoryVisit is an aggregated "visit" session derived from tab_history.

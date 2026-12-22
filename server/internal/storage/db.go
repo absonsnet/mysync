@@ -71,6 +71,9 @@ func Migrate(db *DB) error {
 		createBookmarkStateTable,
 		createBookmarkNodesTable,
 		createServerMetaTable,
+		createWebSessionsTable,
+		createBookmarkTombstonesTable,
+		createDedupeRunsTable,
 	}
 
 	for i, migration := range migrations {
@@ -255,6 +258,10 @@ CREATE INDEX IF NOT EXISTS idx_auth_tokens_hash ON auth_tokens (token_hash);
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_expires ON auth_tokens (expires_at);
 
 CREATE INDEX IF NOT EXISTS idx_bookmark_nodes_user_id ON bookmark_nodes (user_id);
+CREATE INDEX IF NOT EXISTS idx_web_sessions_user_id ON web_sessions (user_id);
+CREATE INDEX IF NOT EXISTS idx_web_sessions_hash ON web_sessions (token_hash);
+CREATE INDEX IF NOT EXISTS idx_bookmark_tombstones_user_id ON bookmark_tombstones (user_id);
+CREATE INDEX IF NOT EXISTS idx_dedupe_runs_user_id ON dedupe_runs (user_id, created_at);
 
 CREATE INDEX IF NOT EXISTS idx_tab_history_user_url_at ON tab_history (user_id, url, occurred_at);
 
@@ -322,3 +329,46 @@ func Backup(db *DB, dest string) error {
 	}
 	return nil
 }
+
+// web_sessions: server-side sessions for the account web page. Only the
+// SHA-256 hash of the cookie value is stored, so a database leak does not
+// hand out live sessions. Distinct from device tokens: a web session can
+// never sync, and a device token can never open the account page.
+const createWebSessionsTable = `
+CREATE TABLE IF NOT EXISTS web_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    expires_at DATETIME NOT NULL,
+    revoked_at DATETIME DEFAULT NULL,
+    FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+);`
+
+// bookmark_tombstones: node ids removed by a server-side dedupe run.
+// Stale clients still holding those nodes get them stripped from pushes
+// and learn the ids from GET /bookmarks so they can drop local copies
+// instead of resurrecting the duplicates on the next sync.
+const createBookmarkTombstonesTable = `
+CREATE TABLE IF NOT EXISTS bookmark_tombstones (
+    user_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    tree_version INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, node_id),
+    FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+);`
+
+// dedupe_runs: one row per applied dedupe, holding a JSON backup of every
+// removed node. The extension trash cannot capture server-side removals,
+// so this record (downloadable from the account page) is the undo path.
+const createDedupeRunsTable = `
+CREATE TABLE IF NOT EXISTS dedupe_runs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    removed_count INTEGER NOT NULL DEFAULT 0,
+    tree_version INTEGER NOT NULL DEFAULT 0,
+    backup_json TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+);`

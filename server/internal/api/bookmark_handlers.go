@@ -34,11 +34,20 @@ func (r *Router) getBookmarks(w http.ResponseWriter, req *http.Request) {
 		writeError(w, "Database error", http.StatusInternalServerError)
 		return
 	}
+	tombstones, err := loadTombstoneIDs(tx, userID)
+	if err != nil {
+		log.Printf("getBookmarks: tombstones: %v", err)
+		writeError(w, "Database error", http.StatusInternalServerError)
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, "Database error", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, models.BookmarksResponse{Version: version, Nodes: nodes})
+	if nodes == nil {
+		nodes = []models.BookmarkNode{}
+	}
+	writeJSON(w, models.BookmarksResponse{Version: version, Nodes: nodes, Tombstones: tombstones})
 }
 
 // putBookmarks handles PUT /bookmarks (full tree replace, optimistic version).
@@ -92,34 +101,68 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 			base = *body.BaseVersion
 		}
 		nodes, _ := r.loadBookmarkNodes(tx, userID)
+		tombstones, _ := loadTombstoneIDs(tx, userID)
 		writeJSONStatus(w, http.StatusConflict, models.BookmarksConflictResponse{
 			Error:         "version_conflict",
 			ServerVersion: serverVer,
 			BaseVersion:   base,
 			Nodes:         nodes,
+			Tombstones:    tombstones,
 			Hint:          "GET /bookmarks then merge and retry with base_version = server version",
 		})
 		return
 	}
 	if body.BaseVersion != nil && *body.BaseVersion != serverVer {
 		nodes, _ := r.loadBookmarkNodes(tx, userID)
+		tombstones, _ := loadTombstoneIDs(tx, userID)
 		writeJSONStatus(w, http.StatusConflict, models.BookmarksConflictResponse{
 			Error:         "version_conflict",
 			ServerVersion: serverVer,
 			BaseVersion:   *body.BaseVersion,
 			Nodes:         nodes,
+			Tombstones:    tombstones,
 			Hint:          "GET /bookmarks then merge and retry with base_version = server version",
 		})
 		return
 	}
 
-	clean, skippedNodes, verr := validateBookmarkNodes(body.Nodes)
+	// Tombstone enforcement: nodes a server dedupe removed (and their
+	// descendants in this payload) are stripped from stale pushes
+	// before storing, so a client that has not pulled since the dedupe
+	// cannot resurrect the duplicates. Stripping happens before
+	// validation so a kept node's tombstoned parent is a removal, not
+	// a missing-parent error.
+	tombstoneIDs, err := loadTombstoneIDs(tx, userID)
+	if err != nil {
+		log.Printf("putBookmarks: tombstones: %v", err)
+		writeError(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+	tombstoneSet := make(map[string]bool, len(tombstoneIDs))
+	for _, id := range tombstoneIDs {
+		tombstoneSet[id] = true
+	}
+	keptNodes, tombstonedNodes := stripTombstoned(body.Nodes, tombstoneSet)
+
+	clean, skippedNodes, verr := validateBookmarkNodes(keptNodes)
 	if verr != "" {
 		writeError(w, verr, http.StatusBadRequest)
 		return
 	}
 	// A payload whose every node was skipped (e.g. only bookmarklets) is
 	// an empty tree in effect and needs the same allow_empty confirmation.
+	if len(clean) == 0 && tombstonedNodes > 0 {
+		// Everything pushed was tombstoned: a no-op, not a clear. The
+		// stored tree stays exactly as it is and the version does not
+		// move; the client learns the tombstones from its next GET.
+		writeJSON(w, map[string]int64{
+			"version":          serverVer,
+			"changed":          0,
+			"skipped_nodes":    int64(skippedNodes),
+			"tombstoned_nodes": int64(tombstonedNodes),
+		})
+		return
+	}
 	if len(clean) == 0 && !body.AllowEmpty {
 		writeError(w, "Empty bookmark tree rejected; send allow_empty:true to clear bookmarks", http.StatusBadRequest)
 		return
@@ -159,9 +202,10 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 	// (bookmarklets, place: queries) so the client can surface the count
 	// instead of the nodes silently vanishing from the synced tree.
 	writeJSON(w, map[string]int64{
-		"version":       newVer,
-		"changed":       boolToInt(changed),
-		"skipped_nodes": int64(skippedNodes),
+		"version":          newVer,
+		"changed":          boolToInt(changed),
+		"skipped_nodes":    int64(skippedNodes),
+		"tombstoned_nodes": int64(tombstonedNodes),
 	})
 }
 

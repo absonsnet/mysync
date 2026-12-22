@@ -36,6 +36,10 @@ func (r *Router) purgeSyncedData(w http.ResponseWriter, req *http.Request) {
 		{"tab_history", `DELETE FROM tab_history WHERE user_id = ?`},
 		{"tabs_current", `DELETE FROM tabs_current WHERE user_id = ?`},
 		{"bookmark_nodes", `DELETE FROM bookmark_nodes WHERE user_id = ?`},
+		// Tombstones and dedupe backups are bookmark data too (ids,
+		// titles, URLs); a purge that kept them would not be a purge.
+		{"bookmark_tombstones", `DELETE FROM bookmark_tombstones WHERE user_id = ?`},
+		{"dedupe_runs", `DELETE FROM dedupe_runs WHERE user_id = ?`},
 	} {
 		if _, err := tx.Exec(q.sql, userID); err != nil {
 			log.Printf("purgeSyncedData: %s: %v", q.name, err)

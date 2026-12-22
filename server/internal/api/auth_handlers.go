@@ -313,17 +313,23 @@ func (r *Router) registerDevice(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, response)
 }
 
-// buildMagicLinkURL constructs a magic-link URL. When `DOMAIN` is configured
-// we assume TLS is terminated at a reverse proxy and use https://. Otherwise
-// we fall back to the incoming request's host and scheme so local development
-// over plain HTTP still produces a clickable link.
+// buildMagicLinkURL constructs the device magic-link URL.
 func (r *Router) buildMagicLinkURL(req *http.Request, token string) string {
+	return r.buildURL(req, "/auth/activate", token)
+}
+
+// buildURL constructs an emailed-link URL for a path, carrying the token
+// in the query. When `DOMAIN` is configured we assume TLS is terminated
+// at a reverse proxy and use https://. Otherwise we fall back to the
+// incoming request's host and scheme so local development over plain
+// HTTP still produces a clickable link.
+func (r *Router) buildURL(req *http.Request, path, token string) string {
 	if r.config.Domain != "" {
-		return "https://" + r.config.Domain + "/auth/activate?token=" + token
+		return "https://" + r.config.Domain + path + "?token=" + token
 	}
 	scheme := "http"
 	if req.TLS != nil {
 		scheme = "https"
 	}
-	return scheme + "://" + req.Host + "/auth/activate?token=" + token
+	return scheme + "://" + req.Host + path + "?token=" + token
 }
