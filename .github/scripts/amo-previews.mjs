@@ -29,6 +29,10 @@ async function api(method, urlPath, body, isForm = false) {
   return text ? JSON.parse(text) : null;
 }
 const enc = encodeURIComponent(GUID);
+process.on('unhandledRejection', (e) => {
+  console.error(`::error::AMO preview sync failed: ${e && e.message ? e.message : e}`);
+  process.exit(1);
+});
 const captions = JSON.parse(fs.readFileSync('store-assets/captions.json', 'utf8'));
 const existing = await api('GET', `/addons/addon/${enc}/previews/`);
 const old = existing.results || [];
