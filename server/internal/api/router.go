@@ -137,6 +137,10 @@ func NewRouter(db *storage.DB, cfg *config.Config) http.Handler {
 }
 
 func (r *Router) setupRoutes() {
+	// Human front door + branded 404 for browsers (API clients keep JSON).
+	r.HandleFunc("/", r.landingPage).Methods("GET")
+	r.NotFoundHandler = http.HandlerFunc(r.notFoundPage)
+
 	// Health check
 	r.HandleFunc("/healthz", r.healthCheck).Methods("GET")
 	r.HandleFunc("/metrics", r.metrics).Methods("GET")

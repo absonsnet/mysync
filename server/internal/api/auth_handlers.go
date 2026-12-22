@@ -116,22 +116,27 @@ func (r *Router) createMagicLink(w http.ResponseWriter, req *http.Request) {
 // into the extension, which redeems it via POST.
 func (r *Router) activateLandingPage(w http.ResponseWriter, req *http.Request) {
 	token := html.EscapeString(strings.TrimSpace(req.URL.Query().Get("token")))
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><title>MySync sign-in</title></head>
-<body style="font-family: system-ui, sans-serif; max-width: 32rem; margin: 3rem auto; padding: 0 1rem;">
-<h1>MySync sign-in</h1>
-<p>Copy this token and paste it into the MySync extension to finish
-pairing this browser. It expires in 15 minutes and can be used once.</p>
-<p><input readonly value="` + token + `" style="width: 100%; padding: 0.5rem; font-family: monospace;"
-  onclick="this.select()"></p>
-<p>Opening this page did not use the token. If you did not request this
+	body := `
+<h1>Finish signing in</h1>
+<p class="tagline">Copy this token and paste it into the MySync extension
+to pair this browser.</p>
+<div class="tokenrow">
+<input id="token" readonly value="` + token + `" onclick="this.select()" aria-label="Sign-in token">
+<button class="btn" id="copy" type="button">Copy</button>
+</div>
+<p class="note">Expires in 15 minutes · can be used once.<br>
+Opening this page did not use the token. If you did not request this
 email, you can ignore it.</p>
-</body>
-</html>`))
+<div class="footer">MySync by ABSONS Technologies</div>
+<script>
+document.getElementById('copy').addEventListener('click',function(){
+  var input=document.getElementById('token');input.select();
+  var done=function(){var b=document.getElementById('copy');b.textContent='Copied';setTimeout(function(){b.textContent='Copy'},2000)};
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(input.value).then(done,function(){document.execCommand('copy');done()})}
+  else{document.execCommand('copy');done()}
+});
+</script>`
+	writePage(w, http.StatusOK, "MySync sign-in", body)
 }
 
 // activateDevice handles POST /auth/activate
