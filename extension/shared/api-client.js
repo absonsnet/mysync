@@ -117,9 +117,11 @@
   }
 
   /**
-   * Rotate this device's token. Returns {device_token, device_id,
-   * expires_at}; the old token is revoked server-side on rotation, so
-   * callers must only replace the stored token after this succeeds.
+   * Rotate this device's token, or heal it when expired-but-not-revoked
+   * (the server accepts that token on this endpoint only). Returns
+   * {device_token, device_id, expires_at}; the old token is revoked
+   * server-side on rotation, so callers must only replace the stored
+   * token after this succeeds.
    */
   async refreshDeviceToken() {
     return await this.authenticatedRequest('POST', '/devices/refresh-token', {});
@@ -404,32 +406,64 @@
             err.code = errorBody.code;
           }
         }
-        if (
-          response.status === 401 &&
-          errorBody &&
-          errorBody.code === 'device_revoked'
-        ) {
-          err.deviceRevoked = true;
-          try {
-            const g =
-              typeof self !== 'undefined'
-                ? self
-                : typeof globalThis !== 'undefined'
-                  ? globalThis
-                  : null;
-            if (g && typeof g.mySyncNotifyDeviceRevoked === 'function') {
-              void Promise.resolve(g.mySyncNotifyDeviceRevoked()).catch(() => {});
-            } else {
-              const br =
-                typeof browser !== 'undefined' && browser.runtime ? browser : null;
-              const cr = typeof chrome !== 'undefined' && chrome.runtime ? chrome : null;
-              const rt = br || cr;
-              if (rt && rt.runtime && rt.runtime.sendMessage) {
-                void rt.runtime.sendMessage({ type: 'LOCAL_DEVICE_REVOKED', reason: 'http_401' });
+        if (response.status === 401 && errorBody && errorBody.code) {
+          // Distinct server codes: expired heals by refreshing, revoked
+          // and invalid require re-pairing. A codeless 401 (legacy
+          // server) is left unclassified here; policy.classifyAuthError
+          // falls back to the locally known expiry.
+          const authStateByCode = {
+            device_token_expired: 'expired',
+            device_revoked: 'revoked',
+            device_token_invalid: 'invalid'
+          };
+          err.authState = authStateByCode[errorBody.code] || null;
+          err.deviceRevoked = err.authState === 'revoked';
+          err.tokenExpired = err.authState === 'expired';
+          // Notify the background so it can heal (expired) or tear down /
+          // persist the honest state (revoked/invalid) even when the
+          // failing call came from popup/options/bookmarks. The refresh
+          // endpoint itself is exempt: its caller owns the outcome, and
+          // notifying would loop heal attempts. The fingerprint lets the
+          // background ignore notices for a token already replaced.
+          if (err.authState && path !== '/devices/refresh-token') {
+            try {
+              const authHeader = headers.Authorization || headers.authorization || '';
+              const presented = authHeader.startsWith('Bearer ')
+                ? authHeader.slice('Bearer '.length)
+                : this.deviceToken;
+              const fingerprint = policy.tokenFingerprint
+                ? policy.tokenFingerprint(presented)
+                : '';
+              const g =
+                typeof self !== 'undefined'
+                  ? self
+                  : typeof globalThis !== 'undefined'
+                    ? globalThis
+                    : null;
+              if (g && typeof g.mySyncNotifyAuthFailure === 'function') {
+                void Promise.resolve(
+                  g.mySyncNotifyAuthFailure(errorBody.code, errorMessage, fingerprint)
+                ).catch(() => {});
+              } else if (g && err.deviceRevoked &&
+                         typeof g.mySyncNotifyDeviceRevoked === 'function') {
+                void Promise.resolve(g.mySyncNotifyDeviceRevoked()).catch(() => {});
+              } else {
+                const br =
+                  typeof browser !== 'undefined' && browser.runtime ? browser : null;
+                const cr = typeof chrome !== 'undefined' && chrome.runtime ? chrome : null;
+                const rt = br || cr;
+                if (rt && rt.runtime && rt.runtime.sendMessage) {
+                  void rt.runtime.sendMessage({
+                    type: err.deviceRevoked ? 'LOCAL_DEVICE_REVOKED' : 'LOCAL_AUTH_FAILED',
+                    reason: 'http_401',
+                    code: errorBody.code,
+                    tokenFingerprint: fingerprint
+                  });
+                }
               }
+            } catch (_) {
+              // not in extension context or messaging unavailable
             }
-          } catch (_) {
-            // not in extension context or messaging unavailable
           }
         }
         throw err;
@@ -582,6 +616,9 @@
     /** @type {string|null} Server error code when present, e.g. device_revoked */
     this.code = null;
     this.deviceRevoked = false;
+    this.tokenExpired = false;
+    /** @type {string|null} 'expired' | 'revoked' | 'invalid' for coded 401s */
+    this.authState = null;
     /** @type {boolean} Set for HTTP 429 (server or local gate) */
     this.rateLimited = false;
     /** @type {number} Suggested wait before retrying, from Retry-After */

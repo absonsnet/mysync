@@ -36,7 +36,15 @@ class BackgroundService {
     const svc = this;
     if (typeof self !== 'undefined') {
       self.mySyncNotifyDeviceRevoked = () => svc.clearPairingAfterServerRevoke('http_401');
+      // Coded 401s from any authed call in this context: heal expired,
+      // tear down revoked, persist invalid. See handleAuthFailure.
+      self.mySyncNotifyAuthFailure = (code, message, fingerprint) =>
+        svc.handleAuthFailure(code, message, fingerprint);
     }
+    /** Coalesces concurrent auth-failure notices into one handling. */
+    this._authFailureInFlight = null;
+    /** Fingerprint + time of the last notice-driven heal attempt. */
+    this._lastHealNotice = null;
   }
 
   async initialize() {
@@ -154,7 +162,10 @@ class BackgroundService {
       const syncState = await this.storage.getSyncState();
       const configured = !!(config.serverUrl && config.deviceToken);
       const reachable = syncState && syncState.serverReachable;
-      const connected = configured && reachable !== false;
+      // A persisted auth failure is not "connected" even when the server
+      // answers healthz: the pairing needs healing or re-pairing.
+      const connected = configured && reachable !== false &&
+        !(syncState && syncState.authState);
 
       if (!this.ext.action || !this.ext.action.setBadgeText) {
         return;
@@ -526,6 +537,10 @@ class BackgroundService {
             } catch (e) {
               logger.warn('Bookmark sync during manual sync:', e);
               result.bookmarksSynced = false;
+              result.bookmarkError = (e && e.message) || 'Bookmark sync failed';
+              result.authState = MySyncPolicy.classifyAuthError
+                ? MySyncPolicy.classifyAuthError(e, config)
+                : null;
             }
           }
           sendResponse({ success: true, result });
@@ -540,7 +555,7 @@ class BackgroundService {
         }
 
         case 'PING_HEARTBEAT': {
-          if (!this.isPaired()) {
+          if (!(await this.isPaired())) {
             sendResponse({ success: false, error: 'Not paired' });
             break;
           }
@@ -558,13 +573,52 @@ class BackgroundService {
 
         case 'BOOKMARK_SYNC_NOW': {
           if (!(await this.isPaired())) {
-            sendResponse({ success: false, error: 'Not paired' });
+            sendResponse({ success: false, error: 'Not paired. Pair this browser first.' });
             break;
           }
-          if (this.bookmarkManager) {
-            await this.bookmarkManager.runSync();
+          const bmConfig = await this.storage.getConfig();
+          if (bmConfig.bookmarkSyncEnabled === false) {
+            sendResponse({ success: false, error: 'Bookmark sync is disabled in Settings.' });
+            break;
           }
-          sendResponse({ success: true });
+          if (!this.bookmarkManager || !this.bookmarkManager.hasBookmarksAPI()) {
+            sendResponse({ success: false, error: 'Bookmarks API is not available in this browser.' });
+            break;
+          }
+          try {
+            await this.bookmarkManager.runSync();
+          } catch (e) {
+            // Report the real failure (auth-coded or otherwise) instead
+            // of a success the options toast would repeat.
+            const authState = MySyncPolicy.classifyAuthError
+              ? MySyncPolicy.classifyAuthError(e, bmConfig)
+              : null;
+            if (authState && MySyncPolicy.persistAuthFailure) {
+              await MySyncPolicy.persistAuthFailure(this.storage, authState, {
+                attemptedToken: bmConfig.deviceToken
+              });
+              await this.updateIconBadge();
+            }
+            sendResponse({
+              success: false,
+              error: authState && MySyncPolicy.authStateMessage
+                ? MySyncPolicy.authStateMessage(authState)
+                : (e && e.message) || 'Bookmark sync failed',
+              code: (e && e.code) || null,
+              authState
+            });
+            break;
+          }
+          const bmState = await this.storage.getBookmarkSyncState();
+          sendResponse({
+            success: true,
+            result: {
+              lastError: bmState.lastError || null,
+              pendingConflict: !!bmState.pendingConflict,
+              lastSyncedAt: bmState.lastSyncedAt || null,
+              localDirty: !!bmState.localDirty
+            }
+          });
           break;
         }
 
@@ -587,7 +641,7 @@ class BackgroundService {
         }
 
         case 'BOOKMARK_RESOLVE_CONFLICT': {
-          if (!this.isPaired()) {
+          if (!(await this.isPaired())) {
             sendResponse({ success: false, error: 'Not paired' });
             break;
           }
@@ -620,7 +674,15 @@ class BackgroundService {
         }
 
         case 'LOCAL_DEVICE_REVOKED': {
-          await this.clearPairingAfterServerRevoke(message.reason || 'message');
+          await this.clearPairingAfterServerRevoke(
+            message.reason || 'message', message.tokenFingerprint);
+          sendResponse({ success: true });
+          break;
+        }
+
+        case 'LOCAL_AUTH_FAILED': {
+          await this.handleAuthFailure(
+            message.code, message.error, message.tokenFingerprint);
           sendResponse({ success: true });
           break;
         }
@@ -740,6 +802,11 @@ class BackgroundService {
     this.apiClient.configure(next.serverUrl, next.deviceToken);
     if (next.deviceToken) {
       this._pairingClearedForRevoke = false;
+      if (next.deviceToken !== previous.deviceToken && MySyncPolicy.clearAuthFailure) {
+        // Fresh pairing/rotation supersedes the old failure banner; the
+        // sync below re-proves it and re-persists if it still fails.
+        await MySyncPolicy.clearAuthFailure(this.storage);
+      }
     }
 
     if (!this.isInitialized) {
@@ -1019,17 +1086,117 @@ class BackgroundService {
   }
 
   /**
-   * Server revoked this device (or its token). Idempotent so SSE + HTTP can race.
+   * Coded 401 notice from an authed call (this context via
+   * mySyncNotifyAuthFailure, popup/options via LOCAL_AUTH_FAILED /
+   * LOCAL_DEVICE_REVOKED). Expired gets one heal attempt per token per
+   * few minutes; revoked tears the pairing down; invalid persists the
+   * honest re-pair state. Notices for a token that has since been
+   * replaced are stale and ignored — a slow call made with the old
+   * token must not clear the new pairing.
    */
-  async clearPairingAfterServerRevoke(source) {
+  async handleAuthFailure(code, message, fingerprint) {
+    if (this._authFailureInFlight) {
+      return this._authFailureInFlight;
+    }
+    const run = (async () => {
+      const config = await this.storage.getConfig();
+      if (!config.deviceToken) {
+        return;
+      }
+      if (fingerprint && MySyncPolicy.tokenFingerprint &&
+          fingerprint !== MySyncPolicy.tokenFingerprint(config.deviceToken)) {
+        logger.warn('Ignoring stale auth-failure notice for a replaced token', code);
+        return;
+      }
+      const authState = MySyncPolicy.classifyAuthError
+        ? MySyncPolicy.classifyAuthError({ code, statusCode: 401 }, config)
+        : null;
+      if (authState === 'revoked') {
+        await this.clearPairingAfterServerRevoke('http_401', fingerprint);
+        return;
+      }
+      if (authState === 'expired') {
+        const fp = MySyncPolicy.tokenFingerprint
+          ? MySyncPolicy.tokenFingerprint(config.deviceToken)
+          : '';
+        const last = this._lastHealNotice;
+        if (last && last.fingerprint === fp &&
+            Date.now() - last.at < (MySyncPolicy.TOKEN_HEAL_MIN_GAP_MS || 300000)) {
+          // Already attempted for this token recently; the persisted
+          // state from that attempt stands until manual action or the
+          // next spaced retry.
+          if (MySyncPolicy.persistAuthFailure) {
+            await MySyncPolicy.persistAuthFailure(this.storage, 'expired', {
+              attemptedToken: config.deviceToken
+            });
+          }
+          await this.updateIconBadge();
+          return;
+        }
+        this._lastHealNotice = { fingerprint: fp, at: Date.now() };
+        try {
+          const healed = MySyncPolicy.healExpiredToken
+            ? await MySyncPolicy.healExpiredToken(this.storage, this.apiClient)
+            : null;
+          if (healed) {
+            this.onTokenRefreshed(healed);
+            void this.syncManager.performSync({ full: true });
+          }
+        } catch (e) {
+          // persistAuthFailure already ran inside the refresh; the
+          // banner/badge below carry the honest state. A revoked verdict
+          // from heal means the device itself is gone: tear down like
+          // any other revocation notice.
+          logger.warn('Expired-token heal failed:', e);
+          const healState = MySyncPolicy.classifyAuthError
+            ? MySyncPolicy.classifyAuthError(e, config)
+            : null;
+          if (healState === 'revoked') {
+            await this.clearPairingAfterServerRevoke('heal_revoked', fp);
+            return;
+          }
+        }
+        await this.updateIconBadge();
+        return;
+      }
+      if (authState === 'invalid' && MySyncPolicy.persistAuthFailure) {
+        await MySyncPolicy.persistAuthFailure(this.storage, 'invalid', {
+          attemptedToken: config.deviceToken
+        });
+        await this.updateIconBadge();
+      }
+    })();
+    this._authFailureInFlight = run;
+    try {
+      await run;
+    } finally {
+      this._authFailureInFlight = null;
+    }
+  }
+
+  /**
+   * Server revoked this device (or its token). Idempotent so SSE + HTTP can race.
+   * A fingerprint, when given, must match the current token: a revocation
+   * notice for a superseded token does not clear the new pairing.
+   */
+  async clearPairingAfterServerRevoke(source, fingerprint) {
     if (this._pairingClearedForRevoke) {
       return;
+    }
+    if (fingerprint && MySyncPolicy.tokenFingerprint) {
+      const config = await this.storage.getConfig();
+      if (config.deviceToken &&
+          fingerprint !== MySyncPolicy.tokenFingerprint(config.deviceToken)) {
+        logger.warn('Ignoring stale revocation notice for a replaced token');
+        return;
+      }
     }
     this._pairingClearedForRevoke = true;
     logger.warn('Device access revoked on server; clearing local pairing and cached data', source || '');
     try {
       await this.resetDerivedState({
         clearPairing: true,
+        authState: 'revoked',
         lastServerError: 'This device was unpaired on the server. Open Settings to pair again.'
       });
     } catch (error) {

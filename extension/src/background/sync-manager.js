@@ -111,10 +111,13 @@
     // this context's client was configured before a settings change.
     this.apiClient.configure(config.serverUrl, config.deviceToken);
 
-    // Rotate the token before it expires (throttled; no-op when fresh).
+    // Rotate before expiry, heal after it (throttled; no-op when fresh).
+    // A manual sync forces one heal attempt past the throttle.
     if (policy.refreshTokenIfNeeded) {
       try {
-        const refreshed = await policy.refreshTokenIfNeeded(this.storage, this.apiClient);
+        const refreshed = await policy.refreshTokenIfNeeded(this.storage, this.apiClient, {
+          forceHeal: options.manual === true
+        });
         if (refreshed && this.backgroundService &&
             typeof this.backgroundService.onTokenRefreshed === 'function') {
           this.backgroundService.onTokenRefreshed(refreshed);
@@ -144,7 +147,11 @@
       return { skipped: true, rateLimited: true, retryAfterMs: waitMs };
     }
 
-    this._forceFullSync = options.full === true;
+    // A persisted auth failure must be re-proven by real authed calls,
+    // not cleared by a sync whose snapshot/remote/history steps all
+    // throttle-skip. Force the full path while authState is set.
+    const priorState = await this.storage.getSyncState();
+    this._forceFullSync = options.full === true || !!(priorState && priorState.authState);
 
     logger.log('Starting sync...');
     this.isSyncing = true;
@@ -169,6 +176,8 @@
         serverReachable: true,
         lastHeartbeatAt: this.lastSyncTime.toISOString(),
         lastServerError: null,
+        authState: null,
+        lastAuthFailureAt: null,
         rateLimitedUntil: 0
       });
       this._persistedRateLimitUntil = 0;
@@ -179,6 +188,39 @@
     } catch (error) {
       logger.error('Sync failed:', error);
 
+      // Persist the failure honestly: popup/options/badge read syncState,
+      // and a failed sync that leaves serverReachable/lastServerError
+      // untouched keeps showing "Connected" over a dead pairing. An HTTP
+      // response proves reachability; a network/timeout failure does not.
+      // Auth-coded failures set authState (re-pair banner); other
+      // failures keep any existing authState until an authed success
+      // clears it.
+      const freshConfig = await this.storage.getConfig();
+      const authState = policy.classifyAuthError
+        ? policy.classifyAuthError(error, freshConfig)
+        : null;
+      const prior = await this.storage.getSyncState();
+      const failureState = {
+        lastServerError: authState && policy.authStateMessage
+          ? policy.authStateMessage(authState)
+          : (error && error.message) || 'Sync failed',
+        serverReachable: !!(error && (error.statusCode || error.status || authState)),
+        lastHeartbeatAt: new Date().toISOString(),
+        authState: authState || (prior && prior.authState) || null
+      };
+      if (authState) {
+        failureState.lastAuthFailureAt = new Date().toISOString();
+      }
+      if (error && error.rateLimited && error.retryAfterMs) {
+        failureState.rateLimitedUntil = Date.now() + error.retryAfterMs;
+        this._persistedRateLimitUntil = failureState.rateLimitedUntil;
+      }
+      await this.storage.setSyncState(failureState);
+      if (this.backgroundService &&
+          typeof this.backgroundService.updateIconBadge === 'function') {
+        void this.backgroundService.updateIconBadge();
+      }
+
       // Implement exponential backoff for failed syncs
       this.syncBackoffMs = Math.min(this.syncBackoffMs * 2, this.maxBackoffMs);
 
@@ -186,7 +228,13 @@
       const serverWait = (error && error.retryAfterMs) || 0;
       this.scheduleRetry(Math.max(this.syncBackoffMs, serverWait));
 
-      return { error: error.message, rateLimited: !!(error && error.rateLimited) };
+      return {
+        error: failureState.lastServerError,
+        code: (error && error.code) || null,
+        authState: failureState.authState,
+        rateLimited: !!(error && error.rateLimited),
+        retryAfterMs: serverWait
+      };
     } finally {
       this._forceFullSync = false;
       this.isSyncing = false;
@@ -419,41 +467,40 @@
       serverReachable: syncState?.serverReachable,
       lastHeartbeatAt: syncState?.lastHeartbeatAt || null,
       lastServerError: syncState?.lastServerError || null,
+      authState: syncState?.authState || null,
+      lastAuthFailureAt: syncState?.lastAuthFailureAt || null,
       rateLimitedForMs: this.apiClient.rateLimitRemainingMs(),
       serverEpochSupported: syncState?.serverEpochSupported !== false
     };
   }
 
   /**
-   * Lightweight unauthenticated /healthz check. Updates syncState so UI can
-   * show "server unreachable" even when the browser is online.
+   * Server + auth verification. /healthz alone masks a dead token (the
+   * server is up, the pairing is not), so when paired this also proves
+   * an authed call, healing an expired token once. Persists honest
+   * syncState via MySyncPolicy.verifyServerAndAuth.
    */
   async runHeartbeat() {
     const config = await this.storage.getConfig();
     if (!config.serverUrl) {
       return { ok: false, skipped: true };
     }
-
-    this.apiClient.configure(config.serverUrl, config.deviceToken);
-    const now = new Date().toISOString();
-    try {
-      const health = await this.apiClient.healthCheck();
-      await this.handleServerEpoch(health && health.server_epoch);
-      await this.storage.setSyncState({
-        serverReachable: true,
-        lastHeartbeatAt: now,
-        lastServerError: null
-      });
-      return { ok: true };
-    } catch (error) {
-      const message = (error && error.message) || 'Server unreachable';
-      await this.storage.setSyncState({
-        serverReachable: false,
-        lastHeartbeatAt: now,
-        lastServerError: message
-      });
-      return { ok: false, error: message };
+    if (!policy.verifyServerAndAuth) {
+      return { ok: false, skipped: true };
     }
+    const result = await policy.verifyServerAndAuth(this.storage, this.apiClient);
+    if (result.health) {
+      await this.handleServerEpoch(result.health.server_epoch);
+    }
+    if (result.healed && result.healedConfig && this.backgroundService &&
+        typeof this.backgroundService.onTokenRefreshed === 'function') {
+      this.backgroundService.onTokenRefreshed(result.healedConfig);
+    }
+    if (this.backgroundService &&
+        typeof this.backgroundService.updateIconBadge === 'function') {
+      void this.backgroundService.updateIconBadge();
+    }
+    return result;
   }
 
   /**
@@ -636,9 +683,9 @@
       return 0;
     }
     const existing = (await this.storage.getRemoteTabs()) || [];
-    const hasCached =
-      existing.length > 0 &&
-      existing.some((d) => Array.isArray(d.tabs) && d.tabs.length > 0);
+    // A cache of zero-tab devices is still a cache: incremental pull is
+    // correct, and forcing full pulls forever would waste quota.
+    const hasCached = existing.length > 0;
     if (!hasCached) {
       return 0;
     }

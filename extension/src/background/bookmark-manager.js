@@ -409,6 +409,22 @@
       if (c.bookmarkSyncEnabled === false) {
         return;
       }
+      // Heal/rotate an expired or expiring token before the first authed
+      // call, so bookmark sync recovers in this run instead of failing
+      // once and waiting for the next alarm. Failure persists authState
+      // via policy; the authed call below then reports honestly.
+      const policy = globalScope.MySyncPolicy;
+      if (policy && policy.refreshTokenIfNeeded) {
+        try {
+          const refreshed = await policy.refreshTokenIfNeeded(this.storage, this.api);
+          if (refreshed && this.service &&
+              typeof this.service.onTokenRefreshed === 'function') {
+            this.service.onTokenRefreshed(refreshed);
+          }
+        } catch (e) {
+          logger.warn('Bookmark sync token refresh failed; continuing:', e);
+        }
+      }
       if (c.bookmarkSyncDirection === 'upload_only' || c.bookmarkSyncDirection === 'bidirectional') {
         const st = await this.storage.getBookmarkSyncState();
         // A device that has never synced has to upload once even though nothing
