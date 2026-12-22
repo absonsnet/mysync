@@ -35,8 +35,8 @@ process.on('unhandledRejection', (e) => {
 });
 async function main() {
   const captions = JSON.parse(fs.readFileSync('store-assets/captions.json', 'utf8'));
-  const existing = await api('GET', `/addons/addon/${enc}/previews/`);
-  const old = existing.results || [];
+  const addon = await api('GET', `/addons/addon/${enc}/`);
+  const old = addon.previews || [];
   console.log(`Existing previews: ${old.length}`);
   for (const p of old) {
     await api('DELETE', `/addons/addon/${enc}/previews/${p.id}/`);
@@ -57,9 +57,9 @@ async function main() {
     }
     position++;
   }
-  const after = await api('GET', `/addons/addon/${enc}/previews/`);
-  console.log(`Done. Previews now: ${(after.results || []).length}`);
-  if ((after.results || []).length !== captions.length) {
+  const after = await api('GET', `/addons/addon/${enc}/`);
+  console.log(`Done. Previews now: ${(after.previews || []).length}`);
+  if ((after.previews || []).length !== captions.length) {
     console.error('Preview count mismatch after sync'); process.exit(1);
   }
 }
