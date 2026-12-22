@@ -5,7 +5,7 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
-## [Unreleased]
+## [Server 1.3.2 / Extension 1.3.1] — 2026-12-22
 
 - Server account page: sign in from the landing page with an emailed
   link (separate credential from device pairing — it cannot pair a
@@ -29,6 +29,13 @@ Changelog.
   `device_revoked` / `device_token_invalid` codes, and the extension
   shows an honest re-pair state instead of "Connected" when authed calls
   fail. Popup device list scrolls correctly and shows zero-tab devices.
+- Bookmark duplication fixes: first sync pulls and adopts server UUIDs
+  before pushing (no union-merge duplicates for shared bookmarks),
+  adoption matches collapsed Firefox Menu items and normalised URLs,
+  create path adopts an existing unmapped sibling instead of copying,
+  and id maps are repaired to strict 1:1. Extension filters and
+  remembers server tombstones so deduped bookmarks stay removed.
+
 ## [Server 1.3.1] — 2026-12-22
 
 - Human front door: branded landing page at `/` (status, store links,
