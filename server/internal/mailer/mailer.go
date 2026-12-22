@@ -65,11 +65,37 @@ func (m *Mailer) SendMagicLink(to, link, token string) error {
 		"— " + m.appName,
 	}, "\r\n")
 
-	msg := m.buildMessage(to, subject, body)
+	return m.send(to, subject, body)
+}
 
+// SendWebLoginLink delivers the account-page sign-in email. This link
+// opens a web session only; it cannot pair a device, and the copy says
+// so, because the same inbox also receives device magic links.
+func (m *Mailer) SendWebLoginLink(to, link string) error {
+	if m.host == "" {
+		return fmt.Errorf("smtp not configured")
+	}
+	subject := m.appName + ": sign in to your account"
+	body := strings.Join([]string{
+		"Hi there,",
+		"",
+		"Click the link below to sign in to your MySync account page,",
+		"where you can see your devices and clean up duplicate bookmarks:",
+		link,
+		"",
+		"This link expires in 15 minutes and can be used once. It signs",
+		"you in on the web only — it does not pair a browser. If you",
+		"didn't request it, you can ignore this email.",
+		"",
+		"— " + m.appName,
+	}, "\r\n")
+	return m.send(to, subject, body)
+}
+
+func (m *Mailer) send(to, subject, body string) error {
+	msg := m.buildMessage(to, subject, body)
 	addr := net.JoinHostPort(m.host, strconv.Itoa(m.port))
 	auth := smtp.PlainAuth("", m.username, m.password, m.host)
-
 	return smtp.SendMail(addr, auth, m.from, []string{to}, msg)
 }
 

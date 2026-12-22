@@ -218,6 +218,21 @@ func (r *Router) setupRoutes() {
 	quota.Use(r.rateLimitMiddleware)
 	quota.HandleFunc("", r.getQuota).Methods("GET")
 
+	// Account web UI (browser session cookie, not a device token).
+	// Registered before the /account API subrouter below so the exact
+	// page paths win; sign-in endpoints reuse the magic-link limiters
+	// (same inbox-flooding / token-guessing risks).
+	r.HandleFunc("/login", r.loginPage).Methods("GET")
+	r.Handle("/login", r.ipRateLimitUnlessDev(r.magicLinkIPLimiter, http.HandlerFunc(r.loginRequest))).Methods("POST")
+	r.HandleFunc("/login/verify", r.loginVerifyPage).Methods("GET")
+	r.Handle("/login/verify", r.ipRateLimit(r.authAttemptIPLimiter, http.HandlerFunc(r.loginVerify))).Methods("POST")
+	r.HandleFunc("/account", r.accountPage).Methods("GET")
+	r.HandleFunc("/account/logout", r.logout).Methods("POST")
+	r.HandleFunc("/account/devices/{id}/revoke", r.accountRevokeDevice).Methods("POST")
+	r.HandleFunc("/account/dedupe", r.dedupePreviewPage).Methods("GET")
+	r.HandleFunc("/account/dedupe/apply", r.dedupeApply).Methods("POST")
+	r.HandleFunc("/account/dedupe/runs/{id}/download", r.dedupeRunDownload).Methods("GET")
+
 	// Account (authenticated)
 	acct := r.PathPrefix("/account").Subrouter()
 	acct.Use(r.authMiddleware)
