@@ -64,6 +64,9 @@ class OptionsController {
       createPairingCodeBtn: document.getElementById('createPairingCodeBtn'),
       registerPairingBtn: document.getElementById('registerPairingBtn'),
 
+      authBanner: document.getElementById('authBanner'),
+      authBannerText: document.getElementById('authBannerText'),
+      authBannerBtn: document.getElementById('authBannerBtn'),
       connectionStatus: document.getElementById('connectionStatus'),
       statusIndicator: document.getElementById('statusIndicator'),
       statusText: document.getElementById('statusText'),
@@ -302,7 +305,10 @@ class OptionsController {
       return;
     }
     const v = syncState.serverReachable;
-    if (v === true) {
+    if (syncState.authState) {
+      // Server answers but the pairing is dead: header must not read healthy.
+      root.setAttribute('data-server-reachable', 'false');
+    } else if (v === true) {
       root.setAttribute('data-server-reachable', 'true');
     } else if (v === false) {
       root.setAttribute('data-server-reachable', 'false');
@@ -320,6 +326,7 @@ class OptionsController {
     const force = opts.force === true;
     const config = await this.storage.getConfig();
     if (!config?.serverUrl || !config?.deviceToken) {
+      await this.refreshAuthBanner();
       return;
     }
 
@@ -327,25 +334,50 @@ class OptionsController {
     const ageMs = previous?.lastHeartbeatAt
       ? Date.now() - new Date(previous.lastHeartbeatAt).getTime()
       : Infinity;
-    if (!force && previous?.serverReachable === true && ageMs < 15_000) {
+    // Skip only a recent fully-healthy verification; a persisted auth
+    // failure always re-verifies (and heals) instead of coasting.
+    if (!force && previous?.serverReachable === true && !previous?.authState && ageMs < 15_000) {
+      await this.refreshAuthBanner();
       return;
     }
 
-    this.apiClient.configure(config.serverUrl, config.deviceToken);
-    const now = new Date().toISOString();
-    try {
-      await this.apiClient.healthCheck();
-      await this.storage.setSyncState({
-        serverReachable: true,
-        lastHeartbeatAt: now,
-        lastServerError: null
+    // Healthz + authed proof (one heal attempt for an expired token);
+    // persists honest syncState including authState.
+    await MySyncPolicy.verifyServerAndAuth(this.storage, this.apiClient);
+    await this.refreshAuthBanner();
+  }
+
+  /**
+   * Persist + show an auth failure from a direct authed call in this
+   * page (the background notice usually beats us to it; this covers a
+   * dead service worker). Returns the authState or null.
+   */
+  async noteAuthFailure(error) {
+    const config = await this.storage.getConfig();
+    const authState = MySyncPolicy.classifyAuthError(error, config);
+    if (authState) {
+      await MySyncPolicy.persistAuthFailure(this.storage, authState, {
+        attemptedToken: config.deviceToken
       });
-    } catch (e) {
-      await this.storage.setSyncState({
-        serverReachable: false,
-        lastHeartbeatAt: now,
-        lastServerError: (e && e.message) || 'Server unreachable'
-      });
+      await this.refreshAuthBanner();
+    }
+    return authState;
+  }
+
+  /** Re-pair banner driven by persisted authState; hidden when healthy. */
+  async refreshAuthBanner() {
+    const banner = this.elements.authBanner;
+    if (!banner) {
+      return;
+    }
+    const state = await this.storage.getSyncState();
+    if (state && state.authState) {
+      this.elements.authBannerText.textContent =
+        MySyncPolicy.authStateMessage(state.authState);
+      banner.style.display = 'flex';
+    } else {
+      banner.style.display = 'none';
+      this.elements.authBannerText.textContent = '';
     }
   }
 
@@ -494,6 +526,7 @@ class OptionsController {
 
   setupEventListeners() {
     this.elements.testConnectionBtn?.addEventListener('click', () => this.testConnection());
+    this.elements.authBannerBtn?.addEventListener('click', () => this.switchTab('setup'));
     this.elements.requestMagicLinkBtn?.addEventListener('click', () => this.requestMagicLink());
     this.elements.activateDeviceBtn?.addEventListener('click', () => this.activateDevice());
     this.elements.resendMagicLinkBtn?.addEventListener('click', () => this.requestMagicLink());
@@ -795,6 +828,9 @@ class OptionsController {
       browser: detectBrowser(),
       registeredAt: Date.now()
     });
+    // A fresh pairing supersedes the old failure banner.
+    await MySyncPolicy.clearAuthFailure(this.storage);
+    await this.refreshAuthBanner();
     this.currentDeviceId = deviceId || null;
     return { next, deviceToken, deviceId };
   }
@@ -807,14 +843,37 @@ class OptionsController {
 
     await this.ensureServerHostPermission(serverUrl);
     this.showLoading('Testing connection...');
-    // Tokenless: a health probe must never carry the paired token to a
-    // server URL typed into the form.
-    const client = APIClient.tokenless(serverUrl);
+    const config = await this.storage.getConfig();
+    const pairedHere = !!config.deviceToken &&
+      MySyncPolicy.normalizeServerUrl(config.serverUrl) ===
+        MySyncPolicy.normalizeServerUrl(serverUrl);
 
     try {
+      if (pairedHere) {
+        // Paired to this server: healthz alone would mask a dead token,
+        // so verify an authed call too (healing an expired token once).
+        const result = await MySyncPolicy.verifyServerAndAuth(this.storage, this.apiClient);
+        this.hideLoading();
+        await this.refreshAuthBanner();
+        if (result.ok && result.authenticated) {
+          this.showStatus('ok', result.healed
+            ? 'Server reachable · session renewed'
+            : 'Server reachable · this device is paired');
+        } else if (result.authState) {
+          this.showStatus('error', MySyncPolicy.authStateMessage(result.authState));
+        } else {
+          this.showStatus('error', `Connection failed: ${result.error || 'Server unreachable'}`);
+        }
+        return;
+      }
+      // Not paired here (or a different URL typed in the form): tokenless
+      // health probe only — the paired token never rides to a typed URL.
+      const client = APIClient.tokenless(serverUrl);
       const response = await client.healthCheck();
       this.hideLoading();
-      this.showStatus('connected', response?.status ? `Server: ${response.status}` : 'Server reachable');
+      this.showStatus('connected', response?.status
+        ? `Server: ${response.status} (not paired to this server)`
+        : 'Server reachable (not paired to this server)');
     } catch (error) {
       this.hideLoading();
       this.showStatus('error', `Connection failed: ${error.message}`);
@@ -1090,7 +1149,13 @@ class OptionsController {
       }
     } else {
       this.showSetupSection();
+      // Revoked pairing was cleared locally; authState keeps the reason
+      // visible instead of a bare "Not connected".
+      if (syncState?.authState) {
+        this.showStatus('error', MySyncPolicy.authStateMessage(syncState.authState));
+      }
     }
+    await this.refreshAuthBanner();
   }
 
   async updateSyncStatusPanel({ forceServerHealth = false } = {}) {
@@ -1105,13 +1170,18 @@ class OptionsController {
     );
     const queuedEvents = await this.storage.getQueuedEvents();
 
-    if (!config.serverUrl || !config.deviceToken) {
+    if (syncState?.authState) {
+      this.elements.syncStatusText.textContent = syncState.authState === 'expired'
+        ? 'Session expired — re-pair required'
+        : 'Re-pair required';
+    } else if (!config.serverUrl || !config.deviceToken) {
       this.elements.syncStatusText.textContent = 'Not configured';
     } else if (!navigator.onLine) {
       this.elements.syncStatusText.textContent = 'Browser offline';
     } else {
       this.elements.syncStatusText.textContent = 'Browser online';
     }
+    await this.refreshAuthBanner();
 
     this.elements.syncQueuedEvents.textContent = String(queuedEvents?.length || 0);
     const lastSyncText = syncState?.lastSyncTime
@@ -1123,7 +1193,10 @@ class OptionsController {
     }
 
     if (this.elements.syncServerStatus) {
-      if (syncState?.serverReachable === false) {
+      if (syncState?.authState) {
+        this.elements.syncServerStatus.textContent = 'Reachable · pairing rejected';
+        this.elements.syncServerStatus.classList.add('value-bad');
+      } else if (syncState?.serverReachable === false) {
         this.elements.syncServerStatus.textContent = 'Unreachable';
         this.elements.syncServerStatus.classList.add('value-bad');
       } else if (syncState?.serverReachable === true) {
@@ -1266,6 +1339,7 @@ class OptionsController {
     } catch (error) {
       this._optQuotaInFlight = null;
       logger.warn('Failed to fetch quota:', error);
+      await this.noteAuthFailure(error);
       const cached = await this.storage.getCachedQuota();
       if (cached && cached.quota) {
         this._applyOptionsQuota(cached.quota);
@@ -1371,6 +1445,7 @@ class OptionsController {
         await this.storage.setCachedDevicesList(devices);
       } catch (error) {
         logger.warn('Failed to load devices from server; using cache if available', error);
+        const authState = await this.noteAuthFailure(error);
         const cached = await this.storage.getCachedDevicesList();
         devices = cached?.devices || [];
         fromCache = true;
@@ -1382,7 +1457,9 @@ class OptionsController {
                   timeStyle: 'short'
                 })
               : 'earlier';
-          this.elements.devicesCacheNotice.textContent = `Could not reach the server. Showing devices list saved in this extension (${t}). Last sync: ${lastSyncStr || 'never'}.`;
+          this.elements.devicesCacheNotice.textContent = authState
+            ? `${MySyncPolicy.authStateMessage(authState)} Showing devices list saved in this extension (${t}).`
+            : `Could not reach the server. Showing devices list saved in this extension (${t}). Last sync: ${lastSyncStr || 'never'}.`;
           this.elements.devicesCacheNotice.style.display = 'block';
         }
       }
@@ -1749,7 +1826,9 @@ class OptionsController {
           });
           return { ...device, tabs };
         })
-        .filter((device) => (device.tabs || []).length > 0);
+        // Zero-tab devices stay visible with 0 tabs; a search term still
+        // hides devices with no matching tabs.
+        .filter((device) => !searchTerm || (device.tabs || []).length > 0);
 
       const prefs = await this.storage.getPreferences();
       const maxTabs = Math.max(10, Math.min(100, prefs.maxTabsPerDevice || 50));
@@ -1786,8 +1865,10 @@ class OptionsController {
         } else if (fromCache) {
           this.elements.currentTabsEmpty.textContent =
             'The server is unreachable and this extension has no tab snapshot in storage. Remote tabs are saved to chrome.storage.local only after a successful online load. Reconnect, open this page, and the list should refresh. If you never saw other devices’ tabs while online, nothing was stored yet.';
+        } else if (searchTerm) {
+          this.elements.currentTabsEmpty.textContent = 'No tabs match your search.';
         } else {
-          this.elements.currentTabsEmpty.textContent = 'No synced tabs to display.';
+          this.elements.currentTabsEmpty.textContent = 'No synced devices to display.';
         }
         return;
       }
@@ -2326,7 +2407,8 @@ class OptionsController {
     const deviceName = `${browserLabel} — ${label}`;
     const count = (device.tabs || []).length;
     const nameSpan = document.createElement('span'); nameSpan.textContent = deviceName;
-    const countSpan = document.createElement('span'); countSpan.className = 'device-count'; countSpan.textContent = count;
+    const countSpan = document.createElement('span'); countSpan.className = 'device-count';
+    countSpan.textContent = `${count} tab${count === 1 ? '' : 's'}`;
     header.appendChild(nameSpan); header.appendChild(countSpan);
     outer.appendChild(header);
 
@@ -2393,6 +2475,13 @@ class OptionsController {
           this.createHistoryTabItem(tab, { showFavicons, deviceId: device.device_id })
         );
       });
+    }
+
+    if (tabs.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'device-empty-tabs';
+      empty.textContent = 'No open tabs on this device.';
+      list.appendChild(empty);
     }
 
     outer.appendChild(list);
@@ -3113,7 +3202,9 @@ class OptionsController {
             ? 'Sync is disabled in Settings.'
             : 'Sync already in progress; try again in a moment.');
         } else if (r.bookmarksSynced === false) {
-          this.showStatus('error', 'Tabs synced, but bookmark sync failed.');
+          this.showStatus('error', r.authState
+            ? MySyncPolicy.authStateMessage(r.authState)
+            : `Tabs synced, but bookmark sync failed${r.bookmarkError ? ': ' + r.bookmarkError : '.'}`);
         } else {
           this.showNotification('Sync complete');
         }
@@ -3152,7 +3243,10 @@ class OptionsController {
 
     this.apiClient.configure(config.serverUrl, config.deviceToken);
     try {
-      await MySyncPolicy.refreshTokenIfNeeded(this.storage, this.apiClient);
+      // Manual sync: force one heal attempt for an expired token.
+      await MySyncPolicy.refreshTokenIfNeeded(this.storage, this.apiClient, {
+        forceHeal: true
+      });
     } catch (e) {
       logger.warn('Device token refresh failed; continuing with current token:', e);
     }
@@ -3175,9 +3269,7 @@ class OptionsController {
     }
 
     const existingRemote = (await this.storage.getRemoteTabs()) || [];
-    const hasRemoteCache =
-      existingRemote.length > 0 &&
-      existingRemote.some((d) => Array.isArray(d.tabs) && d.tabs.length > 0);
+    const hasRemoteCache = existingRemote.length > 0;
     const sincePull = hasRemoteCache && lastServerVersion > 0 ? lastServerVersion : 0;
     const remoteTabsResponse = await this.apiClient.getCurrentTabs(sincePull);
     if (remoteTabsResponse?.devices) {
@@ -3195,7 +3287,11 @@ class OptionsController {
         snapshotCount: tabs.length,
         quotaStatus: snapshotResponse?.quotaStatus || null
       },
-      lastServerVersion
+      lastServerVersion,
+      serverReachable: true,
+      lastServerError: null,
+      authState: null,
+      lastAuthFailureAt: null
     });
 
     return { snapshotCount: tabs.length };
@@ -3256,7 +3352,10 @@ class OptionsController {
       return;
     }
     const st = await this.storage.getSyncState();
-    if (st?.serverReachable === false) {
+    await this.refreshAuthBanner();
+    if (st?.authState) {
+      this.showStatus('error', MySyncPolicy.authStateMessage(st.authState));
+    } else if (st?.serverReachable === false) {
       this.showStatus(
         'warning',
         'Paired — server not reachable. Start the server or check the URL; sync and remote tabs stay offline until it responds.'
@@ -3897,8 +3996,20 @@ class OptionsController {
 
   async performBookmarkSyncNow() {
     try {
-      await ext.runtime.sendMessage({ type: 'BOOKMARK_SYNC_NOW' });
-      this.showNotification('Bookmark sync requested');
+      const response = await ext.runtime.sendMessage({ type: 'BOOKMARK_SYNC_NOW' });
+      if (!response || response.success !== true) {
+        // Never toast success over a refused/failed sync.
+        this.showNotification(
+          `Bookmark sync failed: ${(response && response.error) || 'no response from background'}`
+        );
+      } else if (response.result && response.result.pendingConflict) {
+        this.showNotification('Bookmark sync needs your review: a conflict is waiting below.');
+      } else if (response.result && response.result.lastError) {
+        this.showNotification(`Bookmark sync finished with an error: ${response.result.lastError}`);
+      } else {
+        this.showNotification('Bookmark sync complete');
+      }
+      await this.refreshAuthBanner();
       await this.refreshBookmarkStatusLine();
       await this.refreshBookmarkConflictUI();
       await this.refreshLocalBookmarkTree();

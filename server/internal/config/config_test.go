@@ -37,8 +37,11 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.QuotaLimitMB != 100 {
 		t.Errorf("QuotaLimitMB=%d, want 100", cfg.QuotaLimitMB)
 	}
-	if cfg.TokenTTL != 720*time.Hour {
-		t.Errorf("TokenTTL=%v, want 720h (30 days)", cfg.TokenTTL)
+	if cfg.TokenTTL != DefaultTokenTTL {
+		t.Errorf("TokenTTL=%v, want %v (~10 years)", cfg.TokenTTL, DefaultTokenTTL)
+	}
+	if DefaultTokenTTL < 9*365*24*time.Hour || DefaultTokenTTL > 11*365*24*time.Hour {
+		t.Errorf("DefaultTokenTTL=%v, want about ten years", DefaultTokenTTL)
 	}
 	if cfg.MaxBodyBytes != 2*1024*1024 {
 		t.Errorf("MaxBodyBytes=%d, want 2MiB", cfg.MaxBodyBytes)
@@ -108,7 +111,7 @@ func TestLoadFromEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load with garbage values: %v", err)
 	}
-	if cfg.QuotaLimitMB != 100 || cfg.TokenTTL != 720*time.Hour || cfg.DevMode {
+	if cfg.QuotaLimitMB != 100 || cfg.TokenTTL != DefaultTokenTTL || cfg.DevMode {
 		t.Errorf("garbage env should fall back to defaults: quota=%d ttl=%v dev=%v",
 			cfg.QuotaLimitMB, cfg.TokenTTL, cfg.DevMode)
 	}
@@ -195,5 +198,28 @@ func TestIsSMTPEnabled(t *testing.T) {
 				t.Errorf("IsSMTPEnabled with %s = true, want false (fail closed)", tc.name)
 			}
 		})
+	}
+}
+
+func TestLoadTokenTTLNonPositiveFallsBack(t *testing.T) {
+	clearEnv(t)
+	for _, value := range []string{"0s", "-48h"} {
+		t.Setenv("TOKEN_TTL", value)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load TOKEN_TTL=%s: %v", value, err)
+		}
+		if cfg.TokenTTL != DefaultTokenTTL {
+			t.Errorf("TOKEN_TTL=%s: TokenTTL=%v, want default %v", value, cfg.TokenTTL, DefaultTokenTTL)
+		}
+	}
+	// A positive override is honoured exactly, however short.
+	t.Setenv("TOKEN_TTL", "1h")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TokenTTL != time.Hour {
+		t.Errorf("TOKEN_TTL=1h: TokenTTL=%v, want 1h", cfg.TokenTTL)
 	}
 }

@@ -136,9 +136,13 @@ describe('mergeRemoteDevices', () => {
     expect(merged[0].tabs[0].url).toBe('https://b2.example/');
   });
 
-  test('full pull drops devices with no tabs', () => {
-    const incoming = [dev('a', []), dev('b', [tab('https://b.example/')]), dev('c', undefined)];
-    expect(policy.mergeRemoteDevices([], incoming, 0).map((d) => d.device_id)).toEqual(['b']);
+  test('full pull keeps zero-tab devices visible with 0 tabs', () => {
+    const incoming = [dev('a', []), dev('b', [tab('https://b.example/')]), dev('c', undefined), dev('d', null)];
+    const merged = policy.mergeRemoteDevices([], incoming, 0);
+    expect(merged.map((d) => d.device_id)).toEqual(['a', 'b', 'c', 'd']);
+    expect(merged.find((d) => d.device_id === 'a').tabs).toEqual([]);
+    expect(merged.find((d) => d.device_id === 'c').tabs).toEqual([]);
+    expect(merged.find((d) => d.device_id === 'd').tabs).toEqual([]);
   });
 
   test('full pull with empty response clears the cache', () => {
@@ -170,10 +174,11 @@ describe('mergeRemoteDevices', () => {
     expect(policy.mergeRemoteDevices(existing, [], 3)).toEqual(existing);
   });
 
-  test('incoming device with no tabs removes its cached entry (incremental)', () => {
+  test('incoming device with no tabs replaces its cached entry with 0 tabs (incremental)', () => {
     const existing = [dev('a', [tab('https://a.example/')]), dev('b', [tab('https://b.example/')])];
     const merged = policy.mergeRemoteDevices(existing, [dev('a', [])], 3);
-    expect(merged.map((d) => d.device_id)).toEqual(['b']);
+    expect(merged.map((d) => d.device_id).sort()).toEqual(['a', 'b']);
+    expect(merged.find((d) => d.device_id === 'a').tabs).toEqual([]);
   });
 
   test('devices without an id are ignored; alternate id fields work', () => {
@@ -186,10 +191,11 @@ describe('mergeRemoteDevices', () => {
     expect(merged).toHaveLength(2);
   });
 
-  test('cached devices with no tabs do not survive an incremental merge', () => {
+  test('cached zero-tab devices survive an incremental merge', () => {
     const existing = [dev('a', []), dev('b', [tab('https://b.example/')])];
     const merged = policy.mergeRemoteDevices(existing, [], 3);
-    expect(merged.map((d) => d.device_id)).toEqual(['b']);
+    expect(merged.map((d) => d.device_id).sort()).toEqual(['a', 'b']);
+    expect(merged.find((d) => d.device_id === 'a').tabs).toEqual([]);
   });
 });
 

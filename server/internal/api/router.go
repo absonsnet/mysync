@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -41,6 +42,7 @@ type Router struct {
 	pairingIPLimiter      *rateLimiter // pairing-code generation per IP
 	registerIPLimiter     *rateLimiter // pairing-code redemption attempts per IP
 	registerGlobalLimiter *rateLimiter // pairing-code redemption attempts, all IPs
+	refreshIPLimiter      *rateLimiter // token rotation/heal attempts per IP
 	// serverEpoch identifies this database instance; see storage.EnsureServerEpoch.
 	serverEpoch string
 }
@@ -82,6 +84,9 @@ func NewRouter(db *storage.DB, cfg *config.Config) http.Handler {
 		// if this ever trips).
 		registerIPLimiter:     newRateLimiter(10, 15*time.Minute),
 		registerGlobalLimiter: newRateLimiter(100, 15*time.Minute),
+		// Rotation/heal presents a full device token (not guessable), so
+		// this only caps flooding/churn from one IP.
+		refreshIPLimiter: newRateLimiter(60, 15*time.Minute),
 	}
 
 	// Best effort: an unreadable epoch just means clients skip the reset check
@@ -167,13 +172,18 @@ func (r *Router) setupRoutes() {
 	r.Handle("/devices/register", r.ipRateLimit(r.registerIPLimiter,
 		r.globalRateLimit(r.registerGlobalLimiter, http.HandlerFunc(r.registerDevice)))).Methods("POST")
 
+	// Token rotation/heal is intentionally NOT under the auth-required
+	// subrouter: an expired-but-not-revoked token must reach the handler
+	// to be healed, and the handler itself verifies the presented token
+	// (signature, device state, revocation) before minting a replacement.
+	r.Handle("/devices/refresh-token", r.ipRateLimit(r.refreshIPLimiter,
+		http.HandlerFunc(r.refreshDeviceToken))).Methods("POST")
+
 	// Device routes (require authentication)
 	devices := r.PathPrefix("/devices").Subrouter()
 	devices.Use(r.authMiddleware)
 	devices.Use(r.rateLimitMiddleware)
 	devices.HandleFunc("", r.listDevices).Methods("GET")
-	// Registered before /{id}: token rotation for the authenticated device.
-	devices.HandleFunc("/refresh-token", r.refreshDeviceToken).Methods("POST")
 	devices.HandleFunc("/{id}", r.updateDevice).Methods("PUT")
 	devices.HandleFunc("/{id}", r.revokeDevice).Methods("DELETE")
 
@@ -249,7 +259,7 @@ func (r *Router) authenticate(next http.Handler, allowQueryToken bool) http.Hand
 		if authHeader != "" {
 			parts := strings.SplitN(authHeader, " ", 2)
 			if len(parts) != 2 || parts[0] != "Bearer" {
-				writeSimpleUnauthorized(w, "Invalid authorization header format")
+				writeCodedUnauthorized(w, "device_token_invalid", "Invalid authorization header format")
 				return
 			}
 			token = parts[1]
@@ -258,7 +268,7 @@ func (r *Router) authenticate(next http.Handler, allowQueryToken bool) http.Hand
 		}
 
 		if token == "" {
-			writeSimpleUnauthorized(w, "Authorization header required")
+			writeCodedUnauthorized(w, "device_token_invalid", "Authorization header required")
 			return
 		}
 
@@ -585,29 +595,40 @@ func writeJSONStatus(w http.ResponseWriter, statusCode int, data interface{}) {
 	json.NewEncoder(w).Encode(data)
 }
 
-// deviceAuthFailureDetail maps ValidateDeviceToken failures to a stable client code.
-func deviceAuthFailureDetail(err error) (code string, message string) {
-	if err == nil {
-		return "", "Invalid or expired token"
-	}
-	msg := strings.ToLower(err.Error())
+// deviceAuthFailureDetail maps device-token failures to a stable client
+// code so the extension can heal an expired token, demand re-pairing for
+// a revoked one, and not confuse either with a generic failure. ok=false
+// means the failure is not an auth verdict at all (e.g. a database error)
+// and must surface as a server error, not a fake 401 that sends the user
+// to re-pair over a transient fault.
+func deviceAuthFailureDetail(err error) (code string, message string, ok bool) {
 	switch {
-	case strings.Contains(msg, "token has been revoked"),
-		strings.Contains(msg, "device has been revoked"),
-		strings.Contains(msg, "device no longer exists"):
-		return "device_revoked", "This device was unpaired or its access was revoked."
+	case errors.Is(err, auth.ErrTokenExpired):
+		return "device_token_expired", "This device's token has expired.", true
+	case errors.Is(err, auth.ErrTokenRevoked):
+		return "device_revoked", "This device was unpaired or its access was revoked.", true
+	case errors.Is(err, auth.ErrTokenInvalid):
+		return "device_token_invalid", "Invalid device token.", true
 	default:
-		return "", "Invalid or expired token"
+		return "", "", false
 	}
 }
 
 func writeDeviceAuthFailure(w http.ResponseWriter, err error) {
-	c, m := deviceAuthFailureDetail(err)
-	payload := map[string]string{"error": m}
-	if c != "" {
-		payload["code"] = c
+	code, message, ok := deviceAuthFailureDetail(err)
+	if !ok {
+		log.Printf("device auth check failed: %v", err)
+		writeError(w, "Database error", http.StatusInternalServerError)
+		return
 	}
-	writeJSONStatus(w, http.StatusUnauthorized, payload)
+	writeCodedUnauthorized(w, code, message)
+}
+
+func writeCodedUnauthorized(w http.ResponseWriter, code, message string) {
+	writeJSONStatus(w, http.StatusUnauthorized, map[string]string{
+		"error": message,
+		"code":  code,
+	})
 }
 
 func writeSimpleUnauthorized(w http.ResponseWriter, message string) {

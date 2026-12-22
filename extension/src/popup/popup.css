@@ -95,6 +95,7 @@ body {
   width: 380px;
   max-width: 380px;
   max-height: 600px;
+  overflow-y: auto;
   font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.5;
@@ -297,6 +298,41 @@ body {
   margin: 0 0 10px;
 }
 
+/* ---------- Re-pair banner ---------- */
+.auth-banner {
+  margin: 12px 18px 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--line));
+  background: var(--danger-tint);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.auth-banner-text {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+.auth-banner-btn {
+  align-self: flex-start;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--danger);
+  background: transparent;
+  color: var(--danger);
+  cursor: pointer;
+}
+.auth-banner-btn:hover { background: var(--danger-tint); }
+.device-empty-tabs {
+  padding: 10px 14px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
 /* ---------- Devices & search ---------- */
 
 .devices-search {
@@ -329,6 +365,9 @@ body {
 }
 
 .device-item {
+  /* flex:none: .devices-list is a column flexbox with max-height, and
+     the default flex-shrink clipped device cards instead of scrolling. */
+  flex: none;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--bg-panel);

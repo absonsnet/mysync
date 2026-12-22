@@ -64,7 +64,8 @@ extension options, and pause sync entirely.
 ## Credentials and local storage
 
 - Each paired browser holds a **device token** (a signed credential,
-  30-day default lifetime, automatically rotated before expiry) in
+  ~10-year default lifetime, automatically rotated before expiry and
+  healed if it lapses while the browser is idle) in
   extension-local storage. It is sent only to your configured server.
   Anyone with access to your browser profile could extract it and access
   your synced data until the device is revoked — revoke lost devices from

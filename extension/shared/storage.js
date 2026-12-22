@@ -263,7 +263,10 @@
       lastServerVersion: 0,
       serverReachable: null,
       lastHeartbeatAt: null,
-      lastServerError: null
+      lastServerError: null,
+      /** 'expired' | 'revoked' | 'invalid' | null — see MySyncPolicy. */
+      authState: null,
+      lastAuthFailureAt: null
     });
   }
 
@@ -634,6 +637,11 @@
       serverReachable: null,
       lastHeartbeatAt: null,
       lastServerError: options.lastServerError || null,
+      // A revoke reset keeps its explanation (authState 'revoked') so the
+      // popup/options banner can say why re-pairing is required; every
+      // other reset clears it.
+      authState: options.authState || null,
+      lastAuthFailureAt: options.authState ? new Date(now).toISOString() : null,
       rateLimitedUntil: 0
     });
     // Backfill watermark: without this, the offline-gap backfill would

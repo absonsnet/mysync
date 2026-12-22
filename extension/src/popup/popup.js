@@ -79,6 +79,9 @@ class PopupController {
       toastSuccess: document.getElementById('toastSuccess'),
       toastSuccessText: document.getElementById('toastSuccessText'),
       devicesCacheNotice: document.getElementById('devicesCacheNotice'),
+      authBanner: document.getElementById('authBanner'),
+      authBannerText: document.getElementById('authBannerText'),
+      authBannerBtn: document.getElementById('authBannerBtn'),
       homeView: document.getElementById('homeView'),
       historyView: document.getElementById('historyView'),
       historyTimeline: document.getElementById('historyTimeline'),
@@ -122,6 +125,7 @@ class PopupController {
 
   setupEventListeners() {
     this.elements.openOptionsBtn.addEventListener('click', () => this.openOptions());
+    this.elements.authBannerBtn?.addEventListener('click', () => this.openOptions());
     this.elements.settingsBtn.addEventListener('click', () => this.openOptions());
     this.elements.manualSyncBtn.addEventListener('click', () => this.performManualSync());
     this.elements.refreshBtn.addEventListener('click', () => this.refreshRemoteTabs());
@@ -175,30 +179,16 @@ class PopupController {
 
   /**
    * When the service worker is asleep or the message port fails, background
-   * heartbeat never runs — probe /healthz from the popup and persist result.
+   * heartbeat never runs — verify from the popup and persist the result.
+   * Verification proves an authed call too (healing an expired token
+   * once); /healthz alone would mask a dead pairing as "Connected".
    */
   async runLocalServerProbe() {
     const config = await this.storage.getConfig();
     if (!config?.serverUrl) {
       return;
     }
-    this.apiClient.configure(config.serverUrl, config.deviceToken);
-    const now = new Date().toISOString();
-    try {
-      await this.apiClient.healthCheck();
-      await this.storage.setSyncState({
-        serverReachable: true,
-        lastHeartbeatAt: now,
-        lastServerError: null
-      });
-    } catch (e) {
-      const message = (e && e.message) || 'Server unreachable';
-      await this.storage.setSyncState({
-        serverReachable: false,
-        lastHeartbeatAt: now,
-        lastServerError: message
-      });
-    }
+    await MySyncPolicy.verifyServerAndAuth(this.storage, this.apiClient);
   }
 
   async fetchSyncStatus() {
@@ -235,6 +225,7 @@ class PopupController {
     try {
       const status = await this.fetchSyncStatus();
       this.updateStatusIndicator(status);
+      this.updateAuthBanner(status);
       if (!status.configured) {
         this.showSetupSection();
       } else {
@@ -255,6 +246,15 @@ class PopupController {
     statusText.textContent = '';
     statusText.removeAttribute('title');
 
+    if (status.authState) {
+      // Authed calls are failing: never "Connected", whatever healthz says.
+      statusIndicator.classList.add('error');
+      statusText.textContent = status.authState === 'expired'
+        ? 'Session expired'
+        : 'Re-pair required';
+      statusText.setAttribute('title', MySyncPolicy.authStateMessage(status.authState));
+      return;
+    }
     if (!status.configured) {
       statusIndicator.classList.add('error');
       statusText.textContent = 'Not configured';
@@ -306,6 +306,22 @@ class PopupController {
     } else {
       statusIndicator.classList.add('connected');
       statusText.textContent = 'Connected (not synced yet)';
+    }
+  }
+
+  /** Re-pair banner driven by persisted authState; hidden when healthy. */
+  updateAuthBanner(status) {
+    const banner = this.elements.authBanner;
+    if (!banner) {
+      return;
+    }
+    if (status && status.authState) {
+      this.elements.authBannerText.textContent =
+        MySyncPolicy.authStateMessage(status.authState);
+      banner.style.display = 'flex';
+    } else {
+      banner.style.display = 'none';
+      this.elements.authBannerText.textContent = '';
     }
   }
 
@@ -482,9 +498,11 @@ class PopupController {
 
   createDeviceElement(device, { searchTerm, maxTabs, showFavicons }) {
     const plan = this.planDeviceTabLayout(device.tabs || [], maxTabs, searchTerm);
-    if (plan.matchedCount === 0) {
+    if (plan.matchedCount === 0 && searchTerm) {
       return null;
     }
+    // No search term: a zero-tab device still renders, with 0 tabs, so
+    // "device paired but idle" is distinguishable from "device gone".
 
     const deviceDiv = document.createElement('div');
     deviceDiv.className = 'device-item';
@@ -519,7 +537,7 @@ class PopupController {
       tabCount.textContent = `${plan.matchedCount} / ${plan.totalCount}`;
       tabCount.title = 'Matching / total tabs on device';
     } else {
-      tabCount.textContent = String(plan.matchedCount);
+      tabCount.textContent = `${plan.matchedCount} tab${plan.matchedCount === 1 ? '' : 's'}`;
     }
 
     headerDiv.appendChild(nameDiv);
@@ -569,6 +587,12 @@ class PopupController {
       hint.className = 'tab-overflow-hint';
       hint.textContent = `${plan.totalHidden} more tab${plan.totalHidden === 1 ? '' : 's'} not shown. Raise “Max tabs per device” in Settings → Advanced.`;
       tabsList.appendChild(hint);
+    }
+    if (plan.totalCount === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'device-empty-tabs';
+      empty.textContent = 'No open tabs on this device.';
+      tabsList.appendChild(empty);
     }
 
     const toggle = () => {
@@ -752,6 +776,16 @@ class PopupController {
     } catch (error) {
       this._quotaInFlight = null;
       logger.warn('Failed to update quota info:', error);
+      const config = await this.storage.getConfig();
+      const authState = MySyncPolicy.classifyAuthError(error, config);
+      if (authState) {
+        await MySyncPolicy.persistAuthFailure(this.storage, authState, {
+          attemptedToken: config.deviceToken
+        });
+        const status = await this.getSyncStatus();
+        this.updateStatusIndicator(status);
+        this.updateAuthBanner(status);
+      }
       const cached = await this.storage.getCachedQuota();
       if (cached && cached.quota) {
         this._applyPopupQuota(cached.quota);
@@ -786,6 +820,8 @@ class PopupController {
         serverReachable: syncState?.serverReachable,
         lastHeartbeatAt: syncState?.lastHeartbeatAt || null,
         lastServerError: syncState?.lastServerError || null,
+        authState: syncState?.authState || null,
+        lastAuthFailureAt: syncState?.lastAuthFailureAt || null,
         rateLimitedForMs: Math.max(0, (syncState?.rateLimitedUntil || 0) - Date.now()),
         serverEpochSupported: syncState?.serverEpochSupported !== false
       };
@@ -842,7 +878,22 @@ class PopupController {
         this.showSuccessToast(`Sync complete: ${result.snapshotCount} tabs`);
       } catch (directError) {
         this.hideLoading();
-        this.showError('Sync failed: ' + directError.message);
+        const cfg = await this.storage.getConfig();
+        const authState = MySyncPolicy.classifyAuthError(directError, cfg);
+        if (authState) {
+          await MySyncPolicy.persistAuthFailure(this.storage, authState, {
+            attemptedToken: cfg.deviceToken
+          });
+        } else {
+          await this.storage.setSyncState({
+            lastServerError: directError.message,
+            serverReachable: !!(directError.statusCode || directError.status)
+          });
+        }
+        await this.updateUI();
+        this.showError('Sync failed: ' + (authState
+          ? MySyncPolicy.authStateMessage(authState)
+          : directError.message));
       }
     }
   }
@@ -854,7 +905,10 @@ class PopupController {
     }
     this.apiClient.configure(config.serverUrl, config.deviceToken);
     try {
-      await MySyncPolicy.refreshTokenIfNeeded(this.storage, this.apiClient);
+      // Manual sync: force one heal attempt for an expired token.
+      await MySyncPolicy.refreshTokenIfNeeded(this.storage, this.apiClient, {
+        forceHeal: true
+      });
     } catch (e) {
       logger.warn('Device token refresh failed; continuing with current token:', e);
     }
@@ -874,9 +928,7 @@ class PopupController {
       lastServerVersion = snapshotVersion;
     }
     const existingRemote = (await this.storage.getRemoteTabs()) || [];
-    const hasRemoteCache =
-      existingRemote.length > 0 &&
-      existingRemote.some((d) => Array.isArray(d.tabs) && d.tabs.length > 0);
+    const hasRemoteCache = existingRemote.length > 0;
     const sincePull = hasRemoteCache && lastServerVersion > 0 ? lastServerVersion : 0;
     const remoteTabsResponse = await this.apiClient.getCurrentTabs(sincePull);
     if (remoteTabsResponse?.devices) {
@@ -896,7 +948,9 @@ class PopupController {
       lastServerVersion,
       serverReachable: true,
       lastHeartbeatAt: new Date().toISOString(),
-      lastServerError: null
+      lastServerError: null,
+      authState: null,
+      lastAuthFailureAt: null
     });
     return { snapshotCount: tabs.length };
   }
@@ -942,10 +996,13 @@ class PopupController {
       this.hideLoading();
       if (r?.success && r.status) {
         this.updateStatusIndicator(r.status);
-        if (r.status.serverReachable === false) {
+        this.updateAuthBanner(r.status);
+        if (r.status.authState) {
+          this.showError(MySyncPolicy.authStateMessage(r.status.authState));
+        } else if (r.status.serverReachable === false) {
           this.showError(r.status.lastServerError || 'Server unreachable');
         } else {
-          this.showSuccessToast('Server is reachable');
+          this.showSuccessToast('Server is reachable and this device is paired');
         }
       } else {
         this.showError('Health check did not return status');

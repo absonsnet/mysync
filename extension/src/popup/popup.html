@@ -19,6 +19,12 @@
   </div>
 
   <div class="main-content">
+    <!-- Re-pair banner: shown when authed calls fail (expired/revoked/invalid) -->
+    <div class="auth-banner" id="authBanner" style="display: none;" role="alert">
+      <p class="auth-banner-text" id="authBannerText"></p>
+      <button class="auth-banner-btn" id="authBannerBtn" type="button">Open Settings</button>
+    </div>
+
     <!-- ===== HOME VIEW (default) ===== -->
     <div id="homeView">
       <!-- Configuration Section (shown when not configured) -->
