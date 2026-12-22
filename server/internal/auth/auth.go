@@ -280,13 +280,39 @@ func (s *Service) consumeTokenAndCreateDevice(token, tokenType, deviceName, brow
 // every mint so the table cannot grow without bound; failures are the
 // caller's to treat as best-effort or fatal.
 func cleanupAuthTokensTx(tx *sql.Tx, now time.Time) error {
-	_, err := tx.Exec(`
-		DELETE FROM auth_tokens WHERE id IN (
-			SELECT id FROM auth_tokens
-			WHERE expires_at <= ? OR (revoked = TRUE AND created_at < ?)
-			LIMIT 1000
-		)`, now, now.Add(-7*24*time.Hour))
-	return err
+	// Evaluated in Go, not SQL: stored timestamps carry mixed timezone
+	// offsets (server-local vs UTC), so lexical or SQLite time-function
+	// comparison misjudges expiry on non-UTC hosts. Bounded batch of the
+	// oldest rows; called on every mint, so the table drains steadily.
+	rows, err := tx.Query(`SELECT id, expires_at, created_at, revoked
+		FROM auth_tokens ORDER BY created_at ASC LIMIT 1000`)
+	if err != nil {
+		return err
+	}
+	var dead []string
+	for rows.Next() {
+		var id string
+		var expires, created time.Time
+		var revoked bool
+		if err := rows.Scan(&id, &expires, &created, &revoked); err != nil {
+			rows.Close()
+			return err
+		}
+		if !expires.After(now) || (revoked && created.Before(now.Add(-7*24*time.Hour))) {
+			dead = append(dead, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, id := range dead {
+		if _, err := tx.Exec(`DELETE FROM auth_tokens WHERE id = ?`, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // storeAuthTokenReplacingPrior stores a single-use token after revoking any

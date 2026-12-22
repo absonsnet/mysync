@@ -1,0 +1,131 @@
+package api
+
+import (
+	"fmt"
+	"html"
+	"net/http"
+	"strings"
+)
+
+// Human-facing pages. The server is an API first; these exist so a person
+// who opens the server URL in a browser (a new user verifying the address,
+// a store reviewer, the operator) lands somewhere branded and explanatory
+// instead of a bare 404. Everything is inline — no external assets, no CDN,
+// no trackers — matching the project's privacy stance. The only script is
+// the copy button on the sign-in page, and the page works without it.
+
+const logoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="44" height="44" aria-hidden="true"><rect width="32" height="32" rx="6" fill="#4a90d9"/><rect x="9" y="14" width="14" height="10" rx="2" fill="none" stroke="white" stroke-width="2"/><path d="M12 14v-3a4 4 0 0 1 8 0v3" fill="none" stroke="white" stroke-width="2" stroke-linecap="round"/></svg>`
+
+const faviconDataURI = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%234a90d9'/%3E%3Crect x='9' y='14' width='14' height='10' rx='2' fill='none' stroke='white' stroke-width='2'/%3E%3Cpath d='M12 14v-3a4 4 0 0 1 8 0v3' fill='none' stroke='white' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E"
+
+const pageCSS = `
+:root{--bg:#f4f6f9;--card:#fff;--text:#1a2332;--muted:#5b6b7f;--accent:#4a90d9;--accent-dark:#3573b8;--border:#dde4ec;--ok:#1f9d63}
+@media (prefers-color-scheme:dark){:root{--bg:#0f141c;--card:#182030;--text:#e8eef6;--muted:#9db0c6;--accent:#5ea3e4;--accent-dark:#4a90d9;--border:#2a3850;--ok:#2fbf82}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:1.25rem;line-height:1.55}
+.card{background:var(--card);border:1px solid var(--border);border-radius:16px;box-shadow:0 10px 34px rgba(16,32,56,.10);max-width:30rem;width:100%;padding:2.25rem 2rem;text-align:center}
+.logo{display:flex;justify-content:center;margin-bottom:1rem}
+h1{font-size:1.55rem;margin:0 0 .4rem;letter-spacing:-.01em}
+.tagline{color:var(--muted);margin:0 0 1.4rem}
+.status{display:inline-flex;align-items:center;gap:.45rem;background:var(--bg);border:1px solid var(--border);border-radius:999px;padding:.32rem .85rem;font-size:.86rem;color:var(--muted);margin-bottom:1.5rem}
+.dot{width:.55rem;height:.55rem;border-radius:50%;background:var(--ok);flex:none}
+.actions{display:flex;flex-direction:column;gap:.65rem;margin-bottom:1.4rem}
+.btn{display:block;padding:.72rem 1rem;border-radius:10px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600;border:0;font-size:1rem;cursor:pointer;width:100%}
+.btn:hover{background:var(--accent-dark)}
+.btn.secondary{background:transparent;color:var(--accent);border:1px solid var(--border)}
+.btn.secondary:hover{border-color:var(--accent)}
+.links{font-size:.9rem;color:var(--muted)}
+.links a{color:var(--accent);text-decoration:none}
+.links a:hover{text-decoration:underline}
+.tokenrow{display:flex;gap:.5rem;margin:1.1rem 0 .6rem}
+.tokenrow input{flex:1;min-width:0;padding:.68rem .75rem;border:1px solid var(--border);border-radius:10px;background:var(--bg);color:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.92rem}
+.tokenrow button{flex:none;width:auto;padding:.68rem 1.05rem}
+.note{color:var(--muted);font-size:.9rem;margin:.35rem 0 0}
+.footer{margin-top:1.6rem;padding-top:1.1rem;border-top:1px solid var(--border);font-size:.83rem;color:var(--muted)}
+.footer a{color:var(--muted)}
+`
+
+func writePage(w http.ResponseWriter, status int, title, body string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.WriteHeader(status)
+	fmt.Fprintf(w, `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%s</title>
+<link rel="icon" href="%s">
+<style>%s</style>
+</head>
+<body>
+<main class="card">
+<div class="logo">%s</div>
+%s
+</main>
+</body>
+</html>`, html.EscapeString(title), faviconDataURI, pageCSS, logoSVG, body)
+}
+
+func displayVersion() string {
+	v := Version
+	if len(v) > 0 && v[0] >= '0' && v[0] <= '9' {
+		v = "v" + v
+	}
+	return v
+}
+
+// landingPage handles GET / — the human front door of a sync server.
+func (r *Router) landingPage(w http.ResponseWriter, req *http.Request) {
+	body := fmt.Sprintf(`
+<h1>MySync</h1>
+<p class="tagline">Cross-browser sync for tabs, bookmarks and history.<br>
+This address is a sync server — the extension does the syncing.</p>
+<div><span class="status"><span class="dot"></span>Server online · %s</span></div>
+<div class="actions">
+<a class="btn" href="https://chromewebstore.google.com/detail/mysync/madkfoojcgjaiblgnleeepodmoaofldh">Get the Chrome extension</a>
+<a class="btn secondary" href="https://addons.mozilla.org/en-US/firefox/addon/mysync/">Get the Firefox add-on</a>
+</div>
+<p class="links">Already installed? Open the extension, set the server URL to
+<strong>%s</strong> and pair this browser.</p>
+<div class="footer">Open source (AGPL) · <a href="https://github.com/absonsnet/mysync">GitHub</a> ·
+<a href="https://github.com/absonsnet/mysync/blob/main/docs/self-hosting.md">Self-host your own</a> ·
+<a href="https://github.com/absonsnet/mysync/blob/main/docs/PRIVACY.md">Privacy</a><br>
+by ABSONS Technologies</div>`,
+		html.EscapeString(displayVersion()),
+		html.EscapeString(serverOrigin(req)))
+	writePage(w, http.StatusOK, "MySync — sync server", body)
+}
+
+// serverOrigin reconstructs the public origin the visitor used, so the
+// landing page can show the exact URL to paste into the extension. Only
+// scheme + host are reflected, both escaped by the caller.
+func serverOrigin(req *http.Request) string {
+	scheme := "https"
+	if req.TLS == nil && !strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "http"
+	}
+	host := req.Host
+	if host == "" {
+		host = "this server"
+	}
+	return scheme + "://" + host
+}
+
+// notFoundPage serves browsers a branded 404 while API clients keep JSON.
+func (r *Router) notFoundPage(w http.ResponseWriter, req *http.Request) {
+	if !strings.Contains(req.Header.Get("Accept"), "text/html") {
+		writeError(w, "Not found", http.StatusNotFound)
+		return
+	}
+	body := `
+<h1>Page not found</h1>
+<p class="tagline">This is a MySync sync server. The address you opened
+doesn't exist here — syncing happens through the extension.</p>
+<div class="actions"><a class="btn" href="/">Go to the MySync server page</a></div>
+<div class="footer">by ABSONS Technologies</div>`
+	writePage(w, http.StatusNotFound, "MySync — page not found", body)
+}

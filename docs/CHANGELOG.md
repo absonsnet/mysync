@@ -5,7 +5,18 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
-## [1.3.0] — unreleased
+## [Server 1.3.1] — 2026-12-22
+
+- Human front door: branded landing page at `/` (status, store links,
+  self-hosting/privacy links) instead of a bare 404; redesigned
+  magic-link sign-in page with copy button; branded 404 for browsers
+  while API clients keep JSON. Inline CSS only, dark-mode aware, CSP on
+  HTML responses, no external assets.
+- Fixed auth-token cleanup misjudging expiry on non-UTC hosts (mixed
+  timezone-offset timestamps compared lexically in SQL); cleanup now
+  evaluates rows in Go.
+
+## [1.3.0] — 2026-12-22
 
 Extension 1.3.0 and server 1.3.0 (independent numbers that coincide this
 once). Server deployed to production first (see
