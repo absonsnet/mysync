@@ -226,6 +226,8 @@
        * every difference as an addition rather than a deletion.
        */
       lastServerNodes: null,
+      /** UUIDs the server has reported deleted; never re-uploaded. */
+      bookmarkTombstones: [],
       /** Raw 409 body when action is prompt */
       pendingConflict: null
     });

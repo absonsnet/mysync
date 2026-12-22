@@ -108,6 +108,184 @@
     return m;
   }
 
+  const DEFAULT_PORT_BY_SCHEME = { http: '80', https: '443', ws: '80', wss: '443', ftp: '21' };
+
+  /**
+   * Conservative URL normalisation for *matching* only (the stored URL is
+   * never rewritten): scheme and host case, a default port, and a root
+   * trailing slash are the only differences folded away, so
+   * `HTTPS://Example.COM:443` matches `https://example.com/`. Path case,
+   * non-root trailing slashes, query and fragment all stay significant —
+   * folding any of those could conflate two different bookmarks. Parsed by
+   * hand rather than with `new URL()`, whose constructor also resolves dot
+   * segments and re-encodes characters, which is more than matching should
+   * assume. Non-hierarchical URLs (javascript:, data:, place:, …) and
+   * anything unparseable are returned verbatim.
+   */
+  function normalizeUrlForMatch(url) {
+    const raw = String(url == null ? '' : url);
+    const m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/.exec(raw);
+    if (!m) {
+      return raw;
+    }
+    const scheme = m[1].toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_PORT_BY_SCHEME, scheme)) {
+      return raw;
+    }
+    let authority = m[2];
+    let userinfo = '';
+    const at = authority.lastIndexOf('@');
+    if (at >= 0) {
+      userinfo = authority.slice(0, at + 1);
+      authority = authority.slice(at + 1);
+    }
+    let host = authority;
+    let port = '';
+    if (authority.startsWith('[')) {
+      const close = authority.indexOf(']');
+      if (close >= 0) {
+        host = authority.slice(0, close + 1);
+        if (authority[close + 1] === ':') {
+          port = authority.slice(close + 2);
+        }
+      }
+    } else {
+      const colon = authority.lastIndexOf(':');
+      if (colon >= 0 && /^\d*$/.test(authority.slice(colon + 1))) {
+        host = authority.slice(0, colon);
+        port = authority.slice(colon + 1);
+      }
+    }
+    if (port === DEFAULT_PORT_BY_SCHEME[scheme]) {
+      port = '';
+    }
+    const path = m[3] === '/' ? '' : m[3];
+    return `${scheme}://${userinfo}${host.toLowerCase()}${port ? `:${port}` : ''}${path}${m[4] || ''}${m[5] || ''}`;
+  }
+
+  /** Coerce a tombstone list (array/Set/undefined) to a Set of string ids. */
+  function tombstoneSetOf(tombstones) {
+    const out = new Set();
+    if (!tombstones) {
+      return out;
+    }
+    if (typeof tombstones === 'string') {
+      out.add(tombstones);
+      return out;
+    }
+    for (const id of tombstones) {
+      if (id != null && String(id) !== '') {
+        out.add(String(id));
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Drop tombstoned nodes — and their descendants in the same list, whose
+   * parent is gone — from a node list. A tombstone is the server saying
+   * "this UUID was deleted"; keeping the node (or re-rooting its children
+   * in the sanitiser) would resurrect it on the next upload.
+   */
+  function filterTombstoned(nodes, tombstones) {
+    const dead = tombstoneSetOf(tombstones);
+    const list = Array.isArray(nodes) ? nodes : [];
+    if (dead.size === 0) {
+      return list;
+    }
+    const byId = indexById(list);
+    const isDead = (n) => {
+      const seen = new Set();
+      let cur = n;
+      while (cur && cur.id != null && !seen.has(String(cur.id))) {
+        if (dead.has(String(cur.id))) {
+          return true;
+        }
+        seen.add(String(cur.id));
+        cur = cur.parentId != null && cur.parentId !== '' ? byId.get(String(cur.parentId)) : null;
+      }
+      return false;
+    };
+    return list.filter((n) => n && !isDead(n));
+  }
+
+  /**
+   * Enforce a 1:1 native <-> UUID id map, deterministically.
+   *
+   * The maps are two plain objects written by several paths; a collision
+   * (two natives claiming one UUID, or the two directions disagreeing)
+   * used to survive until upload, where the sanitiser silently dropped
+   * the second native's node — that copy then never synced and nobody
+   * could see why. Here every candidate pair from both directions is
+   * ranked — a correct root pair first, then a pair both directions agree
+   * on, then a one-direction-only pair, ties broken by UUID then native
+   * id — and accepted greedily while both ends are unclaimed. A rejected
+   * native is left *unmapped*, not deleted: the next tree build mints it
+   * a fresh UUID (or content adoption re-links it), so the copy becomes
+   * visible to sync instead of being hidden. A rejected UUID is likewise
+   * left unmapped for adoption/creation on the next apply.
+   *
+   * @returns {{nativeToUUID: object, uuidToNative: object, repaired: number}}
+   */
+  function repairIdMaps(nativeToUUID, uuidToNative) {
+    const pairs = new Map(); // "native\0uuid" -> {native, uuid, sources}
+    const add = (native, uuid) => {
+      if (native == null || uuid == null) {
+        return;
+      }
+      const n = String(native);
+      const u = String(uuid);
+      if (n === '' || u === '') {
+        return;
+      }
+      const key = `${n}\0${u}`;
+      const existing = pairs.get(key);
+      if (existing) {
+        existing.sources++;
+      } else {
+        pairs.set(key, { native: n, uuid: u, sources: 1 });
+      }
+    };
+    for (const [native, uuid] of Object.entries(nativeToUUID || {})) {
+      add(native, uuid);
+    }
+    for (const [uuid, native] of Object.entries(uuidToNative || {})) {
+      add(native, uuid);
+    }
+    const rank = (p) => {
+      const slot = rootSlotOf(p.uuid);
+      if (slot && ROOT_SLOT_BY_NATIVE[p.native] === slot) {
+        return 3; // the browser's own root for this slot: untouchable
+      }
+      if (slot || ROOT_SLOT_BY_NATIVE[p.native]) {
+        // A root id paired with the wrong partner ranks last, unless both
+        // directions agree (an unknown browser's own root slot, seeded
+        // before repair, looks exactly like that).
+        return p.sources >= 2 ? 2 : 0;
+      }
+      return p.sources >= 2 ? 2 : 1;
+    };
+    const ordered = [...pairs.values()].sort((a, b) =>
+      rank(b) - rank(a) ||
+      (a.uuid < b.uuid ? -1 : a.uuid > b.uuid ? 1 : 0) ||
+      (a.native < b.native ? -1 : a.native > b.native ? 1 : 0));
+    const outNative = {};
+    const outUUID = {};
+    let repaired = 0;
+    for (const p of ordered) {
+      if (outNative[p.native] || outUUID[p.uuid]) {
+        repaired++;
+        continue;
+      }
+      outNative[p.native] = p.uuid;
+      outUUID[p.uuid] = p.native;
+    }
+    if (repaired > 0) {
+      logger.warn('Bookmark id-map repair: dropped', repaired, 'colliding mapping(s); affected copies will re-link or mint fresh ids');
+    }
+    return { nativeToUUID: outNative, uuidToNative: outUUID, repaired };
+  }
+
   /**
    * Three-way merge of two bookmark trees, the way a sync engine is supposed to
    * settle a version conflict: per node, not per tree.
@@ -126,12 +304,14 @@
    * @param {Array|null} base
    * @param {Array} ours local tree
    * @param {Array} theirs server tree
+   * @param {Array|Set} [tombstones] UUIDs the server reports as deleted;
+   *   dropped from all three sides so a merge can never re-upload one.
    */
-  function mergeNodeTrees(base, ours, theirs) {
+  function mergeNodeTrees(base, ours, theirs, tombstones) {
     const hasBase = Array.isArray(base);
-    const B = indexById(hasBase ? base : []);
-    const O = indexById(ours);
-    const T = indexById(theirs);
+    const B = indexById(hasBase ? filterTombstoned(base, tombstones) : []);
+    const O = indexById(filterTombstoned(ours, tombstones));
+    const T = indexById(filterTombstoned(theirs, tombstones));
     const out = [];
     const stats = { kept: 0, fromLocal: 0, fromRemote: 0, deleted: 0, conflicts: 0 };
 
@@ -278,6 +458,94 @@
       return !!(this.ext && this.ext.bookmarks && typeof this.ext.bookmarks.getTree === 'function');
     }
 
+    /**
+     * This profile has never completed a bookmark sync: no base snapshot,
+     * no server version, never synced. Its local UUIDs (if any were minted
+     * by an earlier failed attempt) have never reached the server, so they
+     * are provisional and may be replaced by adoption.
+     */
+    _isFirstSync(st) {
+      return !!st && st.lastSyncedAt == null && !st.lastServerNodes &&
+        !(Number(st.lastServerVersion) > 0);
+    }
+
+    /**
+     * Merge server-reported tombstones into the persisted set and return
+     * the full set. Persisting matters: a later push runs before the next
+     * pull, and without the remembered set it would re-upload a local copy
+     * the server already told us was deleted. Capped (most recent kept) so
+     * the state cannot grow without bound; the server phase that sends
+     * tombstones owns their expiry.
+     */
+    async _rememberTombstones(tombstones) {
+      const st = await this.storage.getBookmarkSyncState();
+      const known = Array.isArray(st.bookmarkTombstones) ? st.bookmarkTombstones.map(String) : [];
+      const merged = [...known];
+      const seen = new Set(known);
+      for (const id of tombstoneSetOf(tombstones)) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          merged.push(id);
+        }
+      }
+      const capped = merged.slice(-20000);
+      if (capped.length !== known.length) {
+        await this.storage.setBookmarkSyncState({ bookmarkTombstones: capped });
+      }
+      return new Set(capped);
+    }
+
+    /**
+     * Load the id maps, repair them to 1:1, content-adopt `serverNodes`
+     * onto matching local nodes, and persist. Returns how many server
+     * nodes were adopted. `protectedUUIDs` are UUIDs already known to the
+     * server/base: a local node mapped to one of those is never re-linked
+     * to a different server node, while a local node mapped to an unknown
+     * (provisional, never-uploaded) UUID may be.
+     */
+    async _adoptServerNodes(serverNodes, protectedUUIDs) {
+      const maps = await this.storage.getBookmarkIdMaps();
+      let nativeToUUID = { ...(maps.nativeToUUID || {}) };
+      let uuidToNative = { ...(maps.uuidToNative || {}) };
+      const slotOverride = { ...(maps.slotOverride || {}) };
+      await this._seedRootMappings(nativeToUUID, uuidToNative);
+      ({ nativeToUUID, uuidToNative } = repairIdMaps(nativeToUUID, uuidToNative));
+      const adopted = await this._adoptByContent(serverNodes, nativeToUUID, uuidToNative, {
+        slotOverride,
+        protectedUUIDs
+      });
+      ({ nativeToUUID, uuidToNative } = repairIdMaps(nativeToUUID, uuidToNative));
+      await this.storage.setBookmarkIdMaps({ nativeToUUID, uuidToNative, slotOverride });
+      return adopted;
+    }
+
+    /**
+     * Split a server node list into live nodes and tombstoned nodes (the
+     * latter including descendants of a tombstoned folder). The dead list
+     * is kept for content adoption: a local copy of a deleted bookmark is
+     * adopted onto the tombstoned UUID so upload filtering and the orphan
+     * sweep can act on it, instead of it minting a fresh UUID and
+     * resurrecting the bookmark.
+     */
+    _splitTombstoned(nodes, tombstones) {
+      const list = Array.isArray(nodes) ? nodes : [];
+      const live = filterTombstoned(list, tombstones);
+      const liveSet = new Set(live);
+      return { live, dead: list.filter((n) => n && !liveSet.has(n)) };
+    }
+
+    /** UUIDs that must not be re-linked away: the server tree plus the base. */
+    _protectedUUIDs(serverNodes, st) {
+      const out = new Set();
+      for (const n of serverNodes || []) {
+        if (n && n.id) out.add(String(n.id));
+      }
+      for (const n of (st && st.lastServerNodes) || []) {
+        if (n && n.id) out.add(String(n.id));
+      }
+      return out;
+    }
+
     async initialize() {
       if (!this.hasBookmarksAPI()) {
         return;
@@ -356,11 +624,24 @@
       }
       const s = String(nativeId);
       const maps = await this.storage.getBookmarkIdMaps();
-      const u = maps.nativeToUUID && maps.nativeToUUID[s];
+      const nativeToUUID = { ...(maps.nativeToUUID || {}) };
+      const uuidToNative = { ...(maps.uuidToNative || {}) };
+      const u = nativeToUUID[s];
       if (u) {
-        delete maps.nativeToUUID[s];
-        if (maps.uuidToNative) delete maps.uuidToNative[u];
-        await this.storage.setBookmarkIdMaps(maps);
+        delete nativeToUUID[s];
+        // Only clear the reverse entry if it points at the removed native;
+        // if a colliding second native claimed the same UUID, repair below
+        // lets that surviving copy take the mapping over instead of
+        // stranding it.
+        if (uuidToNative[u] && String(uuidToNative[u]) === s) {
+          delete uuidToNative[u];
+        }
+        const repaired = repairIdMaps(nativeToUUID, uuidToNative);
+        await this.storage.setBookmarkIdMaps({
+          nativeToUUID: repaired.nativeToUUID,
+          uuidToNative: repaired.uuidToNative,
+          slotOverride: maps.slotOverride || {}
+        });
       }
     }
 
@@ -429,7 +710,8 @@
         const st = await this.storage.getBookmarkSyncState();
         // A device that has never synced has to upload once even though nothing
         // is "dirty", otherwise its bookmarks only reach the server on the next
-        // edit.
+        // edit. That first push pull-and-adopts before uploading (see
+        // _doPush), so shared bookmarks are not duplicated by the merge.
         if (st.localDirty || st.lastSyncedAt == null) {
           await this._pushLocked();
         }
@@ -449,10 +731,14 @@
       const maps = await this.storage.getBookmarkIdMaps();
       const tree = await this.ext.bookmarks.getTree();
       const out = [];
-      const nativeToUUID = { ...(maps.nativeToUUID || {}) };
-      const uuidToNative = { ...(maps.uuidToNative || {}) };
+      let nativeToUUID = { ...(maps.nativeToUUID || {}) };
+      let uuidToNative = { ...(maps.uuidToNative || {}) };
       const slotOverride = { ...(maps.slotOverride || {}) };
       await this._seedRootMappings(nativeToUUID, uuidToNative);
+      // 1:1 before minting: a second native claiming an existing UUID is
+      // unmapped here and mints its own below, instead of exporting a
+      // duplicate id the sanitiser would silently drop.
+      ({ nativeToUUID, uuidToNative } = repairIdMaps(nativeToUUID, uuidToNative));
 
       const visit = (nodes, _depth) => {
         if (!nodes) return;
@@ -630,17 +916,77 @@
     }
 
     async _doPush() {
-      const built = await this.buildNodesForServer();
-      const nodes = this._sanitizeNodes(built.nodes);
-      const st = await this.storage.getBookmarkSyncState();
       const token = this._dirtyToken;
-      const body = {
-        base_version: st.lastServerVersion != null ? st.lastServerVersion : 0,
-        nodes
-      };
-      let res;
-      let stored = nodes;
+      let st = await this.storage.getBookmarkSyncState();
+      let body = null;
       let applyLocally = false;
+
+      // Pull-and-adopt before the first push. A profile that has never
+      // synced (or whose id maps were lost, leaving no non-root mapping)
+      // holds the same bookmarks as the server under no ids — or under
+      // provisional ids it minted itself. Pushing first made the 409 merge
+      // union two copies of every shared bookmark. Instead: fetch the
+      // server tree, adopt its UUIDs for matching local content, then push
+      // the merged result at the server's version. If the fetch fails the
+      // push is aborted rather than risking that duplication.
+      const maps = await this.storage.getBookmarkIdMaps();
+      const mappedContent = Object.keys(maps.uuidToNative || {})
+        .filter((u) => !isRootUUID(u)).length;
+      if (this._isFirstSync(st) || mappedContent === 0) {
+        let raw;
+        try {
+          raw = await this.api.getBookmarks();
+        } catch (e) {
+          await this.storage.setBookmarkSyncState({
+            lastError: (e && e.message) || 'first_sync_pull_failed'
+          });
+          throw e;
+        }
+        const serverVersion = raw && raw.version != null ? Number(raw.version) || 0 : 0;
+        const tombstones = await this._rememberTombstones(raw && raw.tombstones);
+        if (serverVersion > 0) {
+          const split = this._splitTombstoned(raw.nodes, tombstones);
+          const legacy = this._normalizeLegacyRoots(split.live);
+          const serverNodes = legacy.nodes;
+          const protectedUUIDs = this._protectedUUIDs(
+            [...serverNodes, ...split.dead], st
+          );
+          await this._adoptServerNodes(serverNodes, protectedUUIDs);
+          if (split.dead.length > 0) {
+            await this._adoptServerNodes(split.dead, protectedUUIDs);
+          }
+          const built = await this.buildNodesForServer();
+          const ours = this._sanitizeNodes(filterTombstoned(built.nodes, tombstones));
+          let nodes;
+          if (serverNodes.length === 0) {
+            // Server tree is empty at a nonzero version (purged): upload
+            // ours at that version. Merging against an empty tree with a
+            // base would read every root as remotely deleted.
+            nodes = ours;
+          } else {
+            const merged = mergeNodeTrees(
+              st.lastServerNodes || null, ours, serverNodes, tombstones
+            );
+            logger.info('Bookmark first-sync adopt-then-merge', merged.stats);
+            nodes = this._sanitizeNodes(merged.nodes);
+            applyLocally = true;
+          }
+          body = { base_version: serverVersion, nodes };
+          st = await this.storage.getBookmarkSyncState();
+        }
+      }
+
+      if (!body) {
+        const built = await this.buildNodesForServer();
+        const tombstones = await this._rememberTombstones(null);
+        const nodes = this._sanitizeNodes(filterTombstoned(built.nodes, tombstones));
+        body = {
+          base_version: st.lastServerVersion != null ? st.lastServerVersion : 0,
+          nodes
+        };
+      }
+      let res;
+      let stored = body.nodes;
       try {
         res = await this.api.putBookmarks(body);
       } catch (e) {
@@ -658,6 +1004,10 @@
         }
       }
       const v = parseVersion(res);
+      if (res && res.tombstones) {
+        const tombstones = await this._rememberTombstones(res.tombstones);
+        stored = filterTombstoned(stored, tombstones);
+      }
       if (applyLocally) {
         // The merged tree contains the other device's work too; put it on this
         // profile so both sides really do end up identical. This runs before the
@@ -684,20 +1034,22 @@
      *   or parked for the user).
      */
     async _handle409(conflict, body) {
+      const tombstones = await this._rememberTombstones(conflict && conflict.tombstones);
       const cfg = await this.storage.getConfig();
       const act = cfg.bookmarkConflictAction || 'auto_merge';
       const del = (await this._deletePolicy()) === 'match_server';
       if (act === 'use_server' || (act === 'auto_prefer' && cfg.bookmarkAutoResolution === 'server_wins')) {
+        const serverNodes = filterTombstoned(conflict.nodes || [], tombstones);
         await this._applyGuarded(
           conflict.server_version,
           conflict.nodes || [],
-          { deleteOrphans: del }
+          { deleteOrphans: del, tombstones }
         );
         await this.storage.setBookmarkSyncState({
           localDirty: false,
           lastError: null,
           pendingConflict: null,
-          lastServerNodes: snapshotNodes(conflict.nodes || []),
+          lastServerNodes: snapshotNodes(serverNodes),
           lastServerVersion: conflict.server_version
         });
         return null;
@@ -708,8 +1060,11 @@
       // The automatic path needs a one-time acknowledgement first.
       const autoLocal = act === 'auto_prefer' && cfg.bookmarkAutoResolution === 'local_wins';
       if (act === 'use_local' || (autoLocal && cfg.bookmarkLocalWinsAcknowledged === true)) {
-        const next = { ...body, base_version: conflict.server_version };
-        return { res: await this.api.putBookmarks(next), nodes: body.nodes };
+        // Even a consented local-wins overwrite must not re-upload a UUID
+        // the server has tombstoned.
+        const nodes = this._sanitizeNodes(filterTombstoned(body.nodes, tombstones));
+        const next = { ...body, base_version: conflict.server_version, nodes };
+        return { res: await this.api.putBookmarks(next), nodes };
       }
       if (act !== 'prompt' && act !== 'auto_prefer') {
         // Default path: settle it the way Chrome does — merge the two trees
@@ -735,8 +1090,28 @@
      */
     async _mergeAndUpload(conflict, ourNodes) {
       const st = await this.storage.getBookmarkSyncState();
-      const serverNodes = Array.isArray(conflict.nodes) ? conflict.nodes : [];
-      const { nodes: raw, stats } = mergeNodeTrees(st.lastServerNodes || null, ourNodes, serverNodes);
+      const tombstones = await this._rememberTombstones(conflict && conflict.tombstones);
+      const split = this._splitTombstoned(conflict.nodes, tombstones);
+      const serverNodes = split.live;
+      // Adopt before merging: a bookmark both devices created independently
+      // sits under two UUIDs, and a UUID-only merge unions both copies.
+      // Rebuilding our side after adoption exports the adopted UUIDs.
+      // Tombstoned nodes are adopted second (live copies win a shared
+      // local match) so a local copy of a deleted bookmark carries the
+      // tombstoned UUID and is filtered out of the merge.
+      const protectedUUIDs = this._protectedUUIDs([...serverNodes, ...split.dead], st);
+      let adopted = await this._adoptServerNodes(serverNodes, protectedUUIDs);
+      if (split.dead.length > 0) {
+        adopted += await this._adoptServerNodes(split.dead, protectedUUIDs);
+      }
+      let ours = ourNodes;
+      if (adopted > 0) {
+        const built = await this.buildNodesForServer();
+        ours = this._sanitizeNodes(built.nodes);
+      }
+      const { nodes: raw, stats } = mergeNodeTrees(
+        st.lastServerNodes || null, ours, serverNodes, tombstones
+      );
       const merged = this._sanitizeNodes(raw);
       logger.info('Bookmark conflict merged automatically', stats);
       try {
@@ -756,12 +1131,25 @@
      * two and upload, rather than skipping the pull (which left our recorded
      * version stale and guaranteed a conflict on the next push).
      */
-    async _mergeAndPush(serverVersion, serverNodes) {
-      const built = await this.buildNodesForServer();
-      const ours = this._sanitizeNodes(built.nodes);
+    async _mergeAndPush(serverVersion, serverNodes, tombstones, deadNodes) {
       const st = await this.storage.getBookmarkSyncState();
+      const dead = await this._rememberTombstones(tombstones);
+      const liveServerNodes = filterTombstoned(serverNodes || [], dead);
+      // Same adopt-before-merge as the 409 path: shared content under two
+      // UUIDs must collapse to the server UUID, not union into duplicates.
+      const protectedUUIDs = this._protectedUUIDs(
+        [...liveServerNodes, ...(deadNodes || [])], st
+      );
+      await this._adoptServerNodes(liveServerNodes, protectedUUIDs);
+      if (deadNodes && deadNodes.length > 0) {
+        await this._adoptServerNodes(deadNodes, protectedUUIDs);
+      }
+      const built = await this.buildNodesForServer();
+      const ours = this._sanitizeNodes(filterTombstoned(built.nodes, dead));
       const token = this._dirtyToken;
-      const { nodes: raw, stats } = mergeNodeTrees(st.lastServerNodes || null, ours, serverNodes);
+      const { nodes: raw, stats } = mergeNodeTrees(
+        st.lastServerNodes || null, ours, liveServerNodes, dead
+      );
       const merged = this._sanitizeNodes(raw);
       logger.info('Bookmark pull merged with local edits', stats);
       const body = { base_version: serverVersion, nodes: merged };
@@ -786,6 +1174,9 @@
         }
       }
       const v = parseVersion(res);
+      if (res && res.tombstones) {
+        stored = filterTombstoned(stored, await this._rememberTombstones(res.tombstones));
+      }
       await this._applyGuarded(v, stored, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
       await this.storage.setBookmarkSyncState({
         lastServerVersion: v,
@@ -820,21 +1211,32 @@
       this.api.configure(config.serverUrl, config.deviceToken);
       const raw = await this.api.getBookmarks();
       const version = raw.version != null ? raw.version : 0;
-      const nodes = Array.isArray(raw.nodes) ? raw.nodes : [];
+      const tombstones = await this._rememberTombstones(raw && raw.tombstones);
+      const split = this._splitTombstoned(raw.nodes, tombstones);
+      const nodes = split.live;
       const st = await this.storage.getBookmarkSyncState();
       if (version === st.lastServerVersion) {
         // Same version we already hold: remember the tree so the next merge has
-        // a base to compare against even if we have never pushed.
+        // a base to compare against even if we have never pushed. A base
+        // recorded before tombstones were sent is scrubbed of them here.
         if (!st.lastServerNodes) {
           await this.storage.setBookmarkSyncState({ lastServerNodes: snapshotNodes(nodes) });
+        } else if (tombstones.size > 0) {
+          const scrubbed = filterTombstoned(st.lastServerNodes, tombstones);
+          if (scrubbed.length !== st.lastServerNodes.length) {
+            await this.storage.setBookmarkSyncState({ lastServerNodes: snapshotNodes(scrubbed) });
+          }
         }
         return;
       }
       if (st.localDirty) {
-        await this._mergeAndPush(version, nodes);
+        await this._mergeAndPush(version, nodes, tombstones, split.dead);
         return;
       }
-      await this._applyGuarded(version, nodes, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
+      await this._applyGuarded(version, raw.nodes || [], {
+        deleteOrphans: (await this._deletePolicy()) === 'match_server',
+        tombstones
+      });
     }
 
     /**
@@ -896,8 +1298,15 @@
       const built = await this.buildNodesForServer();
       const maps = built.maps || {};
       const slotOverride = maps.slotOverride || {};
-      const localById = indexById(built.nodes.filter((n) => !isRootUUID(n.id)));
-      const baseById = indexById(base.filter((n) => !isRootUUID(n.id)));
+      // A local copy of a tombstoned UUID is not a divergence to push: it
+      // must never be re-uploaded, so it does not count against the base.
+      const tombstones = tombstoneSetOf(st.bookmarkTombstones);
+      const localById = indexById(
+        filterTombstoned(built.nodes, tombstones).filter((n) => !isRootUUID(n.id))
+      );
+      const baseById = indexById(
+        filterTombstoned(base, tombstones).filter((n) => !isRootUUID(n.id))
+      );
       let diverged = localById.size !== baseById.size;
       if (!diverged) {
         for (const [id, local] of localById) {
@@ -1059,22 +1468,47 @@
      * this every node looks new, so the tree is duplicated and the old copy
      * swept as orphans.
      *
-     * Matching is on the path from the root plus the URL (bookmarks) or title
-     * (folders), with an occurrence counter so duplicate siblings stay distinct.
+     * Matching is on the path from the root plus the normalised URL
+     * (bookmarks) or title (folders), with an occurrence counter so duplicate
+     * siblings stay distinct. Two refinements over a plain key match:
      *
+     * - Collapsed roots: this browser may have no Bookmarks Menu root
+     *   (Chrome), so menu items physically sit in Other Bookmarks. When —
+     *   and only when — there is no local menu root, a server `@menu/…` path
+     *   also matches the local `@other/…` path, in a second pass after every
+     *   exact-root match has claimed its node, so a genuine Other Bookmarks
+     *   copy is never stolen by a menu copy. A root-level item adopted this
+     *   way is tagged in slotOverride so it re-exports to the menu root.
+     *   On Firefox both roots exist and stay distinct.
+     * - Provisional ids: a local node mapped to a UUID that is in neither
+     *   the server tree nor the merge base (`opts.protectedUUIDs`) was
+     *   minted locally and never uploaded, so adoption may replace that
+     *   mapping. A local node mapped to a protected UUID is never re-linked.
+     *
+     * @param {object} [opts] {slotOverride, protectedUUIDs}
      * @returns {Promise<number>} nodes adopted
      */
-    async _adoptByContent(nodes, nativeToUUID, uuidToNative) {
-      const unmapped = nodes.filter((n) => n && n.id && !uuidToNative[n.id]);
-      if (unmapped.length === 0) {
+    async _adoptByContent(nodes, nativeToUUID, uuidToNative, opts) {
+      const slotOverride = (opts && opts.slotOverride) || null;
+      const protectedUUIDs = (opts && opts.protectedUUIDs) || null;
+      const candidates = (nodes || []).filter(
+        (n) => n && n.id && !isRootUUID(n.id) && !uuidToNative[n.id]
+      );
+      if (candidates.length === 0) {
         return 0;
       }
 
-      const nodeKey = (title, url) => (url ? `u:${url}` : `f:${String(title || '')}`);
+      const nodeKey = (title, url) =>
+        (url ? `u:${normalizeUrlForMatch(url)}` : `f:${String(title || '')}`);
 
       // --- local side: path key -> native id (ambiguous keys are dropped) ---
       const localByKey = new Map();
       const ambiguous = new Set();
+      // Alternate (collapsed-root) index: exact key and occurrence-stripped
+      // base key -> native ids in tree order. Only built when this browser
+      // has no menu root for menu items to live in.
+      const altByKey = new Map();
+      const altByBase = new Map();
       let root = null;
       try {
         const t = await this.ext.bookmarks.getTree();
@@ -1082,6 +1516,12 @@
       } catch (e) {
         return 0;
       }
+      const localSlots = new Set(
+        ((root && root.children) || [])
+          .map((r) => ROOT_SLOT_BY_NATIVE[String(r.id)])
+          .filter(Boolean)
+      );
+      const menuCollapsed = !localSlots.has('menu') && localSlots.has('other');
       const walkLocal = (children, prefix) => {
         const seen = new Map();
         for (const c of children || []) {
@@ -1093,6 +1533,14 @@
             ambiguous.add(key);
           } else {
             localByKey.set(key, String(c.id));
+          }
+          if (menuCollapsed && prefix.startsWith('@other')) {
+            const altBase = `@menu${base.slice('@other'.length)}`;
+            const altKey = `@menu${key.slice('@other'.length)}`;
+            if (!altByKey.has(altKey)) altByKey.set(altKey, []);
+            altByKey.get(altKey).push(String(c.id));
+            if (!altByBase.has(altBase)) altByBase.set(altBase, []);
+            altByBase.get(altBase).push(String(c.id));
           }
           if (c.children) {
             walkLocal(c.children, key);
@@ -1118,23 +1566,20 @@
         list.sort((a, b) => (a.position || 0) - (b.position || 0));
       }
 
-      let adopted = 0;
+      const entries = []; // {node, base, key} in tree order
+      const visited = new Set();
       const walkServer = (parentId, prefix) => {
         const seen = new Map();
         for (const n of childrenOf.get(parentId) || []) {
+          if (visited.has(n.id)) {
+            continue;
+          }
+          visited.add(n.id);
           const base = `${prefix}/${nodeKey(n.title, n.url)}`;
           const c = (seen.get(base) || 0) + 1;
           seen.set(base, c);
           const key = `${base}#${c}`;
-          if (!uuidToNative[n.id] && !ambiguous.has(key)) {
-            const nid = localByKey.get(key);
-            // Only claim a local node that nothing else owns.
-            if (nid && !nativeToUUID[nid]) {
-              uuidToNative[n.id] = nid;
-              nativeToUUID[nid] = n.id;
-              adopted++;
-            }
-          }
+          entries.push({ node: n, base, key });
           walkServer(n.id, key);
         }
       };
@@ -1143,13 +1588,104 @@
         const slot = rootSlotOf(n && n.id);
         if (slot) {
           sawRoot = true;
+          visited.add(n.id);
           walkServer(n.id, `@${slot}`);
+        }
+      }
+      // A partial list (e.g. only the tombstoned nodes) may carry children
+      // of a root without the root node itself; walk those roots too.
+      for (const parentId of childrenOf.keys()) {
+        const slot = rootSlotOf(parentId);
+        if (slot) {
+          sawRoot = true;
+          walkServer(parentId, `@${slot}`);
         }
       }
       if (!sawRoot) {
         // Payload from a server that predates root slots: treat top level as
         // "other" rather than leaving every node unmatched.
         walkServer('', '@other');
+      }
+      // Anything still unvisited hangs off a parent absent from the list;
+      // match it as top-level "other" rather than not at all.
+      const knownIds = new Set(nodes.filter((n) => n && n.id).map((n) => n.id));
+      for (const n of nodes) {
+        if (n && n.id && !visited.has(n.id) && !isRootUUID(n.id) &&
+            n.parentId != null && n.parentId !== '' && !knownIds.has(n.parentId)) {
+          walkServer(n.parentId, '@other');
+        }
+      }
+
+      const claimedNatives = new Set();
+      const canClaim = (nativeId, serverNode) => {
+        if (claimedNatives.has(nativeId)) {
+          return false;
+        }
+        const current = nativeToUUID[nativeId];
+        if (!current || current === serverNode.id) {
+          return true;
+        }
+        // Provisional, never-uploaded id: safe to replace. A protected id
+        // (present on the server or in the base) belongs to a real synced
+        // node and is never re-linked to a different server node. Without
+        // a protected set the caller has not proven any id provisional, so
+        // mapped nodes are refused outright (the pre-existing behaviour).
+        return !!protectedUUIDs && !protectedUUIDs.has(String(current));
+      };
+      let adopted = 0;
+      const claim = (nativeId, serverNode, collapsed) => {
+        const previousNative = uuidToNative[serverNode.id];
+        if (previousNative && String(previousNative) !== nativeId &&
+            nativeToUUID[String(previousNative)] === serverNode.id) {
+          delete nativeToUUID[String(previousNative)];
+        }
+        const previousUUID = nativeToUUID[nativeId];
+        if (previousUUID && previousUUID !== serverNode.id &&
+            uuidToNative[previousUUID] &&
+            String(uuidToNative[previousUUID]) === nativeId) {
+          delete uuidToNative[previousUUID];
+        }
+        uuidToNative[serverNode.id] = nativeId;
+        nativeToUUID[nativeId] = serverNode.id;
+        claimedNatives.add(nativeId);
+        if (slotOverride) {
+          if (collapsed && serverNode.parentId === rootUUID('menu')) {
+            slotOverride[serverNode.id] = 'menu';
+          } else if (slotOverride[serverNode.id]) {
+            delete slotOverride[serverNode.id];
+          }
+        }
+        adopted++;
+      };
+
+      // Pass 1: exact-root matches only.
+      for (const { node, key } of entries) {
+        if (uuidToNative[node.id] || ambiguous.has(key)) {
+          continue;
+        }
+        const nid = localByKey.get(key);
+        if (nid && canClaim(nid, node)) {
+          claim(nid, node, false);
+        }
+      }
+      // Pass 2: collapsed menu items sitting in Other Bookmarks. Exact
+      // occurrence first, then any still-unclaimed identical sibling —
+      // occurrence numbering across two roots collapsed into one cannot
+      // line up, and identical copies are interchangeable.
+      if (menuCollapsed) {
+        for (const { node, base, key } of entries) {
+          if (uuidToNative[node.id] || !key.startsWith('@menu')) {
+            continue;
+          }
+          const pool = [
+            ...(altByKey.get(key) || []),
+            ...(altByBase.get(base) || [])
+          ];
+          const nid = pool.find((id) => canClaim(id, node));
+          if (nid) {
+            claim(nid, node, true);
+          }
+        }
       }
 
       if (adopted > 0) {
@@ -1160,6 +1696,13 @@
 
     async _applyFromServer(version, nodes, opts) {
       const deleteOrphans = opts && opts.deleteOrphans;
+      // Tombstoned UUIDs are dropped before anything is created, adopted
+      // or snapshotted as the merge base; a mapped local copy then falls
+      // to the orphan sweep below (subject to its guards) instead of
+      // being re-uploaded.
+      const tombstones = await this._rememberTombstones(opts && opts.tombstones);
+      const split = this._splitTombstoned(nodes, tombstones);
+      nodes = split.live;
       const byId = new Map();
       for (const n of nodes) {
         if (n && n.id) {
@@ -1176,12 +1719,13 @@
       }
 
       const maps = await this.storage.getBookmarkIdMaps();
-      const uuidToNative = { ...(maps.uuidToNative || {}) };
-      const nativeToUUID = { ...(maps.nativeToUUID || {}) };
+      let uuidToNative = { ...(maps.uuidToNative || {}) };
+      let nativeToUUID = { ...(maps.nativeToUUID || {}) };
       const slotOverride = { ...(maps.slotOverride || {}) };
       const availableSlots = await this._availableSlots();
 
       const protectedIds = await this._seedRootMappings(nativeToUUID, uuidToNative);
+      ({ nativeToUUID, uuidToNative } = repairIdMaps(nativeToUUID, uuidToNative));
       const topParentId = await this.getDefaultParentId();
 
       const legacy = this._normalizeLegacyRoots(nodes);
@@ -1195,7 +1739,22 @@
 
       // Claim nodes we already hold under different ids *before* anything is
       // created or swept, so a reinstall re-links instead of duplicating.
-      await this._adoptByContent(nodes, nativeToUUID, uuidToNative);
+      const applyState = await this.storage.getBookmarkSyncState();
+      const protectedUUIDs = this._protectedUUIDs([...nodes, ...split.dead], applyState);
+      await this._adoptByContent(nodes, nativeToUUID, uuidToNative, {
+        slotOverride,
+        protectedUUIDs
+      });
+      if (split.dead.length > 0) {
+        // Link local copies of deleted bookmarks to their tombstoned UUIDs
+        // (live adoption above already claimed any shared match), so the
+        // orphan sweep below removes them instead of a later push
+        // re-uploading them under a fresh UUID.
+        await this._adoptByContent(split.dead, nativeToUUID, uuidToNative, {
+          slotOverride,
+          protectedUUIDs
+        });
+      }
       // The id space as it stood before this apply creates anything. The
       // orphan sweep below must judge overlap/doomed on this snapshot:
       // judged on the live map, the server nodes just created (and mapped)
@@ -1349,7 +1908,7 @@
           sweepError = 'id_space_diverged';
           await this.storage.setBookmarkSyncState({
             lastError: sweepError,
-            pendingConflict: { server_version: version, nodes }
+            pendingConflict: { server_version: version, nodes, tombstones: [...tombstones] }
           });
         } else {
           const doomed = mapped.filter((u) => !serverSet.has(u));
@@ -1361,7 +1920,7 @@
             sweepError = 'bulk_delete_blocked';
             await this.storage.setBookmarkSyncState({
               lastError: sweepError,
-              pendingConflict: { server_version: version, nodes }
+              pendingConflict: { server_version: version, nodes, tombstones: [...tombstones] }
             });
           } else {
             for (const u of doomed) {
@@ -1376,7 +1935,7 @@
                 }
               }
               delete uuidToNative[u];
-              if (nid && nativeToUUID[nid]) {
+              if (nid && nativeToUUID[nid] === u) {
                 delete nativeToUUID[nid];
               }
             }
@@ -1384,12 +1943,10 @@
         }
       }
 
-      for (const u of Object.keys(uuidToNative)) {
-        const nid = uuidToNative[u];
-        if (nid) {
-          nativeToUUID[nid] = u;
-        }
-      }
+      // Final 1:1 enforcement before persisting. This replaces a blind
+      // backfill of nativeToUUID from uuidToNative, which turned any
+      // collision into a silent overwrite of the other copy's mapping.
+      ({ nativeToUUID, uuidToNative } = repairIdMaps(nativeToUUID, uuidToNative));
 
       // Drop tags for nodes no longer in the tree so the map can't grow forever.
       for (const u of Object.keys(slotOverride)) {
@@ -1537,37 +2094,49 @@
     async _create(n, parentId, index, uuidToNative, nativeToUUID) {
       const isFolder = !n.url || n.url === '';
 
-      // De-duplicate legacy root placeholders only: if a folder titled like
-      // a root ("Mobile bookmarks", "Other bookmarks", …) already exists
-      // under the same parent, reuse it instead of nesting another copy —
-      // the proliferation bug this was written for. Ordinary folders are
-      // NOT title-matched: two distinct user folders can legitimately share
-      // a title under one parent, and reusing by title would conflate them
-      // (children merged into one folder). _adoptByContent already re-links
-      // genuinely identical folders by path before anything is created.
-      // KNOWN LIMIT: a user folder actually named like a root, sitting
-      // unmapped under the same parent as an incoming root placeholder, can
-      // still be claimed as that placeholder.
-      const isLegacyRootTitle =
-        !!ROOT_SLOT_BY_TITLE[String(n.title || '').trim().toLowerCase()];
-      if (isFolder && isLegacyRootTitle) {
-        try {
-          const siblings = await this.ext.bookmarks.getChildren(parentId);
-          const existing = siblings.find(
-            (s) => !s.url && (s.title || '') === (n.title || '')
-          );
-          if (existing) {
-            const eid = String(existing.id);
-            // Only claim it if nothing else already owns this native id.
-            if (!nativeToUUID[eid]) {
-              uuidToNative[n.id] = eid;
-              nativeToUUID[eid] = n.id;
-              return;
-            }
+      // Create-path guard: before creating, adopt an unmapped local
+      // sibling that is already the same bookmark (same parent, same
+      // normalised URL) or the same folder (same parent, same title).
+      // _adoptByContent re-links by full path first, but it can miss —
+      // a parent folder adopted/created under a different path, an
+      // ambiguous key, a node that appeared after adoption ran — and
+      // creating anyway is exactly how duplicate copies were born.
+      // Only an *unmapped* sibling (or one already mapped to this UUID)
+      // may be claimed, in sibling order, so mapped distinct copies —
+      // including legitimately identical siblings — are never conflated,
+      // and repeated incoming copies claim successive local copies.
+      try {
+        const siblings = await this.ext.bookmarks.getChildren(parentId);
+        const wantedUrl = isFolder ? null : normalizeUrlForMatch(n.url);
+        const existing = (siblings || []).find((sib) => {
+          if (!sib || sib.id == null || ROOT_SLOT_BY_NATIVE[String(sib.id)]) {
+            return false; // never claim a permanent root folder
           }
-        } catch (e) {
-          // getChildren can fail on invalid parentId; fall through to create.
+          const owner = nativeToUUID[String(sib.id)];
+          if (owner && owner !== n.id) {
+            return false;
+          }
+          return isFolder
+            ? !sib.url && (sib.title || '') === (n.title || '')
+            : !!sib.url && normalizeUrlForMatch(sib.url) === wantedUrl;
+        });
+        if (existing) {
+          const eid = String(existing.id);
+          this._linkIdMaps(n.id, eid, uuidToNative, nativeToUUID);
+          // Converge on the server copy, as the mapped-node apply path
+          // does, so the adopted title/URL do not bounce back as an edit.
+          try {
+            await this.ext.bookmarks.update(eid, {
+              title: n.title || '',
+              ...(isFolder ? {} : { url: n.url })
+            });
+          } catch (e) {
+            logger.warn('Bookmark adopt-on-create update', e);
+          }
+          return;
         }
+      } catch (e) {
+        // getChildren can fail on invalid parentId; fall through to create.
       }
 
       const created = await this.ext.bookmarks.create({
@@ -1576,9 +2145,28 @@
         title: n.title || '',
         url: isFolder ? undefined : n.url
       });
-      const newId = String(created.id);
-      uuidToNative[n.id] = newId;
-      nativeToUUID[newId] = n.id;
+      this._linkIdMaps(n.id, String(created.id), uuidToNative, nativeToUUID);
+    }
+
+    /**
+     * Link uuid <-> native in both maps, clearing any stale half-links so
+     * the pair stays 1:1 (a recreated node must not leave its old native
+     * still claiming the UUID, or vice versa).
+     */
+    _linkIdMaps(uuid, nativeId, uuidToNative, nativeToUUID) {
+      const previousNative = uuidToNative[uuid];
+      if (previousNative && String(previousNative) !== nativeId &&
+          nativeToUUID[String(previousNative)] === uuid) {
+        delete nativeToUUID[String(previousNative)];
+      }
+      const previousUUID = nativeToUUID[nativeId];
+      if (previousUUID && previousUUID !== uuid &&
+          uuidToNative[previousUUID] &&
+          String(uuidToNative[previousUUID]) === nativeId) {
+        delete uuidToNative[previousUUID];
+      }
+      uuidToNative[uuid] = nativeId;
+      nativeToUUID[nativeId] = uuid;
     }
 
     async getDefaultParentId() {
@@ -1606,13 +2194,17 @@
         return { ok: false, error: 'no_conflict' };
       }
       if (choice === 'use_server' || choice === 'server') {
-        const nodes = p.nodes || [];
+        const tombstones = await this._rememberTombstones(p.tombstones);
+        const nodes = filterTombstoned(p.nodes || [], tombstones);
         const sv = p.serverVersion != null ? p.serverVersion : p.server_version;
-        await this._applyGuarded(sv, nodes, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
+        await this._applyGuarded(sv, p.nodes || [], {
+          deleteOrphans: (await this._deletePolicy()) === 'match_server',
+          tombstones
+        });
         await this.storage.setBookmarkSyncState({
           pendingConflict: null,
           lastError: null,
-          lastServerNodes: snapshotNodes(p.nodes || [])
+          lastServerNodes: snapshotNodes(nodes)
         });
         return { ok: true };
       }
@@ -1621,7 +2213,8 @@
         // automatic local_wins path for later conflicts.
         await this.storage.setConfig({ bookmarkLocalWinsAcknowledged: true });
         const built = await this.buildNodesForServer();
-        const nodes = this._sanitizeNodes(built.nodes);
+        const tombstones = await this._rememberTombstones(p.tombstones);
+        const nodes = this._sanitizeNodes(filterTombstoned(built.nodes, tombstones));
         const sv = p.serverVersion != null ? p.serverVersion : p.server_version;
         const body = { base_version: sv, nodes };
         const res = await this.api.putBookmarks(body);
@@ -1642,4 +2235,7 @@
   globalScope.BookmarkManager = BookmarkManager;
   // Exported for tests: the merge is the part worth pinning down.
   globalScope.mergeBookmarkTrees = mergeNodeTrees;
+  globalScope.normalizeBookmarkUrlForMatch = normalizeUrlForMatch;
+  globalScope.repairBookmarkIdMaps = repairIdMaps;
+  globalScope.filterTombstonedBookmarks = filterTombstoned;
 })(typeof self !== 'undefined' ? self : window);
