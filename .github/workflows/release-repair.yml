@@ -34,3 +34,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/release.sh server 1.4.0
+      - name: Remove empty single-side release left by failed job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Combined v1.4.0 is the real release; the empty Server v1.4.0
+          # page was created by the failed job. Delete release, keep tag.
+          if gh release view server-v1.4.0 --json assets -q '.assets|length' | grep -qx 0; then
+            gh release delete server-v1.4.0 --yes
+            echo "Deleted empty Server v1.4.0 release (tag kept)."
+          fi
