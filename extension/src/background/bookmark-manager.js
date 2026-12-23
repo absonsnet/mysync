@@ -1023,8 +1023,10 @@
         // silently dropping them until the user touches a bookmark again.
         localDirty: this._dirtyToken !== token,
         lastSyncedAt: Date.now(),
-        lastError: null,
-        pendingConflict: null
+        // Preserve a sweep conflict the local apply just parked.
+        ...((await this.storage.getBookmarkSyncState()).pendingConflict
+          ? {}
+          : { lastError: null, pendingConflict: null })
       });
     }
 
@@ -1183,8 +1185,9 @@
         lastServerNodes: snapshotNodes(stored),
         localDirty: this._dirtyToken !== token,
         lastSyncedAt: Date.now(),
-        lastError: null,
-        pendingConflict: null
+        ...((await this.storage.getBookmarkSyncState()).pendingConflict
+          ? {}
+          : { lastError: null, pendingConflict: null })
       });
     }
 
@@ -1215,7 +1218,10 @@
       const split = this._splitTombstoned(raw.nodes, tombstones);
       const nodes = split.live;
       const st = await this.storage.getBookmarkSyncState();
-      if (version === st.lastServerVersion) {
+      const parkedSweep =
+        st.pendingConflict &&
+        (st.lastError === 'bulk_delete_blocked' || st.lastError === 'id_space_diverged');
+      if (version === st.lastServerVersion && !parkedSweep) {
         // Same version we already hold: remember the tree so the next merge has
         // a base to compare against even if we have never pushed. A base
         // recorded before tombstones were sent is scrubbed of them here.
@@ -1893,6 +1899,17 @@
         // pre-apply snapshot, not the map this apply just extended.
         const mapped = preApplyMapped;
         const overlap = mapped.filter((u) => serverSet.has(u)).length;
+        const doomed = mapped.filter((u) => !serverSet.has(u));
+        // Tombstoned UUIDs are explicitly authorised deletions (e.g. the
+        // server-side dedupe the user confirmed): their local copies are
+        // always removed, and they never count toward the guards below.
+        // A dedupe that removes 8351 of 8664 nodes is not an accident to
+        // block — the user already confirmed it on the server page.
+        const tombstonedDoomed = doomed.filter((u) => tombstones.has(u));
+        const otherDoomed = doomed.filter((u) => !tombstones.has(u));
+        // Guard denominator excludes tombstoned copies: judge only the
+        // unexplained orphans against the tree that would remain.
+        const judgedMapped = mapped.length - tombstonedDoomed.length;
 
         // The sweep assumes "mapped locally but absent from the server" means
         // "deleted on another device". That only holds while both sides share
@@ -1900,7 +1917,8 @@
         // against a tree another device built from its *own* fresh UUIDs, every
         // local id looks orphaned and the sweep deletes the entire profile.
         // Zero overlap is never a legitimate delete — surface it instead.
-        if (mapped.length > 0 && overlap === 0) {
+        // (Tombstoned copies are still removed: that deletion is explicit.)
+        if (mapped.length > 0 && overlap === 0 && otherDoomed.length > 0) {
           logger.warn(
             'Bookmark orphan sweep aborted: server tree shares no ids with the local map',
             { local: mapped.length, server: serverSet.size }
@@ -1910,36 +1928,24 @@
             lastError: sweepError,
             pendingConflict: { server_version: version, nodes, tombstones: [...tombstones] }
           });
-        } else {
-          const doomed = mapped.filter((u) => !serverSet.has(u));
+          await this._removeDoomed(tombstonedDoomed, uuidToNative, nativeToUUID, protectedIds);
+        } else if (judgedMapped >= 10 && otherDoomed.length > judgedMapped / 2) {
           // The zero-overlap check above catches total divergence, but not a
-          // bug that would take most of a tree with it. Anything past half is
-          // not a sync, it is an accident — park it for a human instead.
-          if (mapped.length >= 10 && doomed.length > mapped.length / 2) {
-            logger.warn('Bookmark orphan sweep aborted: would remove', doomed.length, 'of', mapped.length);
-            sweepError = 'bulk_delete_blocked';
-            await this.storage.setBookmarkSyncState({
-              lastError: sweepError,
-              pendingConflict: { server_version: version, nodes, tombstones: [...tombstones] }
-            });
-          } else {
-            for (const u of doomed) {
-              const nid = uuidToNative[u];
-              if (nid && !protectedIds.has(String(nid))) {
-                await this._trashSubtree(String(nid));
-                try {
-                  // remove() rejects on non-empty folders; removeTree() covers both.
-                  await this.ext.bookmarks.removeTree(String(nid));
-                } catch (e) {
-                  logger.warn('Bookmark orphan remove', e);
-                }
-              }
-              delete uuidToNative[u];
-              if (nid && nativeToUUID[nid] === u) {
-                delete nativeToUUID[nid];
-              }
-            }
-          }
+          // bug that would take most of a tree with it. Anything past half
+          // (of the non-tombstoned tree) is not a sync, it is an accident —
+          // park it for a human instead. Tombstoned copies still go.
+          logger.warn(
+            'Bookmark orphan sweep aborted: would remove',
+            otherDoomed.length, 'of', judgedMapped, 'non-tombstoned'
+          );
+          sweepError = 'bulk_delete_blocked';
+          await this.storage.setBookmarkSyncState({
+            lastError: sweepError,
+            pendingConflict: { server_version: version, nodes, tombstones: [...tombstones] }
+          });
+          await this._removeDoomed(tombstonedDoomed, uuidToNative, nativeToUUID, protectedIds);
+        } else {
+          await this._removeDoomed(doomed, uuidToNative, nativeToUUID, protectedIds);
         }
       }
 
@@ -1963,6 +1969,9 @@
         lastServerNodes: snapshotNodes(nodes),
         lastSyncedAt: Date.now(),
         lastError: sweepError,
+        // A completed sweep resolves any conflict an earlier blocked
+        // sweep parked; a still-blocked sweep keeps its parked conflict.
+        ...(sweepError ? {} : { pendingConflict: null }),
         localDirty: legacy.changed
       });
       if (legacy.changed) {
@@ -1973,13 +1982,68 @@
     }
 
     /**
-     * Record a subtree before deleting it, so a sync that removes the wrong
-     * thing is an annoyance rather than a loss. Capped and time-limited; this
-     * is an undo window, not a second copy of the user's bookmarks.
+     * Remove doomed mapped copies. Only topmost natives are trashed and
+     * removeTree'd — a tombstoned folder's descendants are doomed too, and
+     * capturing/removing every one of thousands individually is quadratic
+     * storage churn. Id maps are cleaned for every doomed UUID.
      */
-    async _trashSubtree(nativeId) {
+    async _removeDoomed(doomed, uuidToNative, nativeToUUID, protectedIds) {
+      const nativeByUUID = new Map();
+      for (const u of doomed) {
+        const nid = uuidToNative[u];
+        if (nid && !protectedIds.has(String(nid))) {
+          nativeByUUID.set(u, String(nid));
+        }
+      }
+      const doomedNatives = new Set(nativeByUUID.values());
+      let topmost = [...doomedNatives];
       try {
-        const sub = await this.ext.bookmarks.getSubTree(nativeId);
+        const tree = await this.ext.bookmarks.getTree();
+        const parentOf = new Map();
+        const walk = (node) => {
+          for (const c of (node && node.children) || []) {
+            parentOf.set(String(c.id), String(node.id));
+            walk(c);
+          }
+        };
+        walk(tree && tree[0]);
+        topmost = topmost.filter((nid) => {
+          let cur = parentOf.get(nid);
+          while (cur != null) {
+            if (doomedNatives.has(cur)) return false;
+            cur = parentOf.get(cur);
+          }
+          return true;
+        });
+      } catch (e) {
+        logger.warn('Bookmark sweep tree walk failed; removing individually', e);
+      }
+      await this._trashSubtrees(topmost);
+      for (const nid of topmost) {
+        try {
+          // remove() rejects on non-empty folders; removeTree() covers both.
+          await this.ext.bookmarks.removeTree(nid);
+        } catch (e) {
+          logger.warn('Bookmark orphan remove', e);
+        }
+      }
+      for (const u of doomed) {
+        const nid = uuidToNative[u];
+        delete uuidToNative[u];
+        if (nid && nativeToUUID[nid] === u) {
+          delete nativeToUUID[nid];
+        }
+      }
+    }
+
+    /**
+     * Record subtrees before deleting them, so a sync that removes the wrong
+     * thing is an annoyance rather than a loss. One trash batch and one
+     * storage write for the whole sweep. Capped and time-limited; this is
+     * an undo window, not a second copy of the user's bookmarks.
+     */
+    async _trashSubtrees(nativeIds) {
+      try {
         const items = [];
         const flatten = (node, path) => {
           if (!node) return;
@@ -1991,8 +2055,11 @@
             flatten(c, here);
           }
         };
-        for (const node of sub || []) {
-          flatten(node, '');
+        for (const nativeId of nativeIds) {
+          const sub = await this.ext.bookmarks.getSubTree(nativeId);
+          for (const node of sub || []) {
+            flatten(node, '');
+          }
         }
         if (items.length === 0) {
           return;
@@ -2005,6 +2072,10 @@
       } catch (e) {
         logger.warn('Bookmark trash capture failed', e);
       }
+    }
+
+    async _trashSubtree(nativeId) {
+      return this._trashSubtrees([nativeId]);
     }
 
     /** Recreate everything still inside the undo window, into "Other bookmarks". */
@@ -2201,9 +2272,13 @@
           deleteOrphans: (await this._deletePolicy()) === 'match_server',
           tombstones
         });
+        const after = await this.storage.getBookmarkSyncState();
         await this.storage.setBookmarkSyncState({
-          pendingConflict: null,
-          lastError: null,
+          // Apply clears the conflict on success; if the sweep re-parked
+          // it, keep it visible instead of pretending it resolved.
+          ...(after.pendingConflict
+            ? {}
+            : { pendingConflict: null, lastError: null }),
           lastServerNodes: snapshotNodes(nodes)
         });
         return { ok: true };
