@@ -282,4 +282,86 @@ describe('applyFromServer orphan-sweep guards', () => {
     expect(state.lastServerNodes).toEqual([]);
     expect(state.lastServerVersion).toBe(14);
   });
+
+  test('massive tombstoned dedupe sweep is not bulk-blocked', async () => {
+    // 100 mapped, 10 survivors on the server, 90 tombstoned duplicates:
+    // the user already confirmed this deletion on the server page.
+    const { storage, bookmarks, manager } = await setup(100);
+    const serverNodes = Array.from({ length: 10 }, (_, i) => serverNode(i));
+    const tombstones = Array.from({ length: 90 }, (_, i) => `uuid-${i + 10}`);
+    await manager.applyFromServer(20, serverNodes, { deleteOrphans: true, tombstones });
+    manager.stopTimers();
+
+    for (let i = 0; i < 10; i++) {
+      expect(bookmarks.nodes.has(String(100 + i))).toBe(true);
+    }
+    for (let i = 10; i < 100; i++) {
+      expect(bookmarks.nodes.has(String(100 + i))).toBe(false);
+    }
+    const state = await storage.getBookmarkSyncState();
+    expect(state.lastError).toBeNull();
+    expect(state.pendingConflict).toBeNull();
+    const maps = await storage.getBookmarkIdMaps();
+    expect(Object.keys(maps.uuidToNative).filter((u) => u.startsWith('uuid-')))
+      .toHaveLength(10);
+    // One trash batch for the whole sweep, all 90 captured.
+    const trash = await storage.get('bookmarkTrash', []);
+    expect(trash).toHaveLength(1);
+    expect(trash[0].items).toHaveLength(90);
+  });
+
+  test('non-tombstoned bulk still blocks, but tombstoned copies are removed', async () => {
+    // 20 mapped: 4 survivors, 6 tombstoned, 10 unexplained orphans.
+    // Judged tree is 14, unexplained 10 > half: park those, remove tombstoned.
+    const { storage, bookmarks, manager } = await setup(20);
+    const serverNodes = [0, 1, 2, 3].map(serverNode);
+    const tombstones = [4, 5, 6, 7, 8, 9].map((i) => `uuid-${i}`);
+    await manager.applyFromServer(21, serverNodes, { deleteOrphans: true, tombstones });
+    manager.stopTimers();
+
+    for (let i = 4; i < 10; i++) {
+      expect(bookmarks.nodes.has(String(100 + i))).toBe(false);
+    }
+    for (let i = 10; i < 20; i++) {
+      expect(bookmarks.nodes.has(String(100 + i))).toBe(true);
+    }
+    const state = await storage.getBookmarkSyncState();
+    expect(state.lastError).toBe('bulk_delete_blocked');
+    expect(state.pendingConflict).toMatchObject({ server_version: 21 });
+  });
+
+  test('parked bulk conflict retries on next pull at same version and clears', async () => {
+    // Simulates a device where an older build parked bulk_delete_blocked
+    // and already recorded lastServerVersion: pull must not early-return.
+    const { storage, bookmarks, manager } = await setup(100);
+    const serverNodes = Array.from({ length: 10 }, (_, i) => serverNode(i));
+    const tombstones = Array.from({ length: 90 }, (_, i) => `uuid-${i + 10}`);
+    await storage.setConfig({
+      serverUrl: 'https://sync.example',
+      deviceToken: 'opaque-token',
+      bookmarkSyncDirection: 'bidirectional'
+    });
+    await storage.setBookmarkSyncState({
+      lastServerVersion: 20,
+      lastServerNodes: serverNodes,
+      lastSyncedAt: Date.now(),
+      localDirty: false,
+      lastError: 'bulk_delete_blocked',
+      pendingConflict: { server_version: 20, nodes: serverNodes, tombstones }
+    });
+    manager.api = {
+      configure: jest.fn(),
+      getBookmarks: jest.fn(async () => ({ version: 20, nodes: serverNodes, tombstones }))
+    };
+    await manager.pull();
+    manager.stopTimers();
+
+    expect(manager.api.getBookmarks).toHaveBeenCalled();
+    for (let i = 10; i < 100; i++) {
+      expect(bookmarks.nodes.has(String(100 + i))).toBe(false);
+    }
+    const state = await storage.getBookmarkSyncState();
+    expect(state.lastError).toBeNull();
+    expect(state.pendingConflict).toBeNull();
+  });
 });

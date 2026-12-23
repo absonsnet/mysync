@@ -5,6 +5,16 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
+## [Extension 1.4.1] — 2026-12-23
+
+- Tombstoned bookmark copies are now always removed locally: they are
+  explicitly authorised deletions (e.g. server-side dedupe), so they no
+  longer count toward the orphan-sweep bulk-delete guard, and they are
+  removed even when unexplained orphans are parked for review. A sweep
+  conflict parked by an older build retries on the next pull instead of
+  staying stuck, and a completed sweep clears the parked conflict.
+  Large sweeps trash/remove topmost folders only, in one batch.
+
 ## [Server 1.4.1] — 2026-12-23
 
 - Dedupe no longer refuses trees where exact duplicates are more than
