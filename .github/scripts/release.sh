@@ -19,8 +19,14 @@ export GH_TOKEN="${GH_TOKEN:?}"
 if [ -f dist/SHA256SUMS ]; then mv dist/SHA256SUMS "dist/SHA256SUMS-${side}.txt"; fi
 
 tag_exists() { gh api "repos/${repo}/git/ref/tags/$1" >/dev/null 2>&1; }
+release_exists() { gh release view "$1" --repo "$repo" >/dev/null 2>&1; }
 
-if tag_exists "ext-v${version}" && tag_exists "server-v${version}"; then
+# Combine only for a genuine joint release: both tags exist AND neither
+# side already published its own separate release page for this version
+# (e.g. server-v1.4.1 shipped alone yesterday; ext-v1.4.1 today must not
+# spawn a half-empty combined page beside it).
+if tag_exists "ext-v${version}" && tag_exists "server-v${version}" \
+   && ! release_exists "ext-v${version}" && ! release_exists "server-v${version}"; then
   rel_tag="v${version}"; title="MySync v${version}"
 else
   if [ "$side" = extension ]; then rel_tag="ext-v${version}"; title="Extension v${version}";
