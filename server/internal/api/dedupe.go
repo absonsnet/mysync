@@ -34,7 +34,9 @@ import (
 //
 // Safety rails: root nodes (no parent) are never removed or merged; the
 // survivor of a group is the lowest-position copy; a plan that would
-// remove more than half the tree aborts untouched; every removal is
+// remove more than half the tree (the signature of repeated past
+// duplication, e.g. union merges) requires extra explicit confirmation
+// in the UI and is rejected server-side without it; every removal is
 // tombstoned so stale clients cannot resurrect it, and backed up as JSON
 // in dedupe_runs because the extension trash never sees server removals.
 
@@ -65,9 +67,11 @@ type dedupePlan struct {
 	RemovedNodes []models.BookmarkNode // every removed node, incl. folder descendants
 	Groups       []dedupeGroup
 	TierB        []tierBGroup
-	// Abort is true when the plan would remove >50% of the tree: almost
-	// certainly a corrupt tree or a bug, never a cleanup to apply blind.
-	Abort bool
+	// NeedsExtraConfirm is true when the plan would remove >50% of the
+	// tree. That is exactly what years of repeated duplication look
+	// like, so it is allowed — but only after the user explicitly
+	// confirms the before/after counts, never on a plain submit.
+	NeedsExtraConfirm bool
 }
 
 func nodeParent(n models.BookmarkNode) string {
@@ -310,7 +314,7 @@ func planDedupe(nodes []models.BookmarkNode) *dedupePlan {
 		plan.TierB = append(plan.TierB, tb)
 	}
 
-	plan.Abort = plan.TotalNodes > 0 && len(plan.RemovedNodes)*2 > plan.TotalNodes
+	plan.NeedsExtraConfirm = plan.TotalNodes > 0 && len(plan.RemovedNodes)*2 > plan.TotalNodes
 	return plan
 }
 
@@ -404,16 +408,22 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, version int64, csrf, msg st
 	var b strings.Builder
 	b.WriteString(`<h1>Remove duplicate bookmarks</h1>`)
 	b.WriteString(noticeHTML(msg))
+	after := plan.TotalNodes - len(plan.RemovedNodes)
 	fmt.Fprintf(&b, `<p class="tagline">Your synced tree has %d nodes. `+
 		`Exact duplicates that can be removed safely: <strong>%d</strong>. `+
+		`After dedupe: <strong>%d nodes</strong>. `+
 		`Possible duplicates kept for your review: <strong>%d</strong> URLs.</p>`,
-		plan.TotalNodes, len(plan.RemovedNodes), len(plan.TierB))
+		plan.TotalNodes, len(plan.RemovedNodes), after, len(plan.TierB))
 
-	if plan.Abort {
-		fmt.Fprintf(&b, `<div class="alert">This would remove more than half of your `+
-			`bookmark tree (%d of %d nodes), so dedupe is refusing to run. `+
-			`That usually means the synced tree itself is damaged — check your `+
-			`bookmarks in the browser first.</div>`, len(plan.RemovedNodes), plan.TotalNodes)
+	if plan.NeedsExtraConfirm {
+		fmt.Fprintf(&b, `<div class="alert">This removes more than half of your `+
+			`bookmark tree: <strong>%d of %d nodes</strong>, leaving %d. That is `+
+			`what repeated duplication over time looks like — the same bookmarks `+
+			`copied again and again — but check the sample groups below first. `+
+			`If they look like your real bookmarks repeated, confirm explicitly `+
+			`at the bottom to proceed. A downloadable backup of everything `+
+			`removed is saved either way.</div>`,
+			len(plan.RemovedNodes), plan.TotalNodes, after)
 	}
 
 	b.WriteString(`<h2>Safe to remove (exact duplicates)</h2>`)
@@ -458,15 +468,24 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, version int64, csrf, msg st
 		b.WriteString(`</div></div>`)
 	}
 
-	if len(plan.RemovedNodes) > 0 && !plan.Abort {
+	if len(plan.RemovedNodes) > 0 {
 		fmt.Fprintf(&b, `<form method="post" action="/account/dedupe/apply" class="actions">`+
 			`<input type="hidden" name="csrf" value="%s">`+
-			`<input type="hidden" name="version" value="%d">`+
-			`<button class="btn" type="submit">Remove %d exact duplicates</button></form>`+
+			`<input type="hidden" name="version" value="%d">`,
+			html.EscapeString(csrf), version)
+		if plan.NeedsExtraConfirm {
+			fmt.Fprintf(&b, `<label class="field"><input type="checkbox" name="confirm_massive" value="yes" required> `+
+				`I checked the groups above: these are duplicates, and I want to `+
+				`remove %d of %d nodes, leaving %d.</label>`+
+				`<label class="field">Type REMOVE to confirm`+
+				`<input type="text" name="confirm_text" autocomplete="off" required `+
+				`placeholder="REMOVE"></label>`,
+				len(plan.RemovedNodes), plan.TotalNodes, after)
+		}
+		fmt.Fprintf(&b, `<button class="btn" type="submit">Remove %d exact duplicates</button></form>`+
 			`<p class="note">A backup of everything removed is saved on this server `+
 			`and downloadable from your account page. Your browsers will drop the `+
-			`duplicates on their next sync.</p>`,
-			html.EscapeString(csrf), version, len(plan.RemovedNodes))
+			`duplicates on their next sync.</p>`, len(plan.RemovedNodes))
 	}
 	b.WriteString(`<div class="footer"><a href="/account">Back to your account</a> · MySync by ABSONS Technologies</div>`)
 	return b.String()
@@ -528,9 +547,14 @@ func (r *Router) dedupeApply(w http.ResponseWriter, req *http.Request) {
 		http.Redirect(w, req, "/account?msg=dedupe-none", http.StatusSeeOther)
 		return
 	}
-	if plan.Abort {
-		writeWidePage(w, http.StatusUnprocessableEntity, "MySync — dedupe refused",
-			r.dedupePreviewBody(plan, version, sessionCSRFToken(sessionToken), ""))
+	if plan.NeedsExtraConfirm &&
+		(req.FormValue("confirm_massive") != "yes" ||
+			strings.TrimSpace(req.FormValue("confirm_text")) != "REMOVE") {
+		// Removing most of the tree needs the explicit checkbox + typed
+		// confirmation from the preview; a plain or crafted submit is
+		// rejected and nothing changes.
+		writeWidePage(w, http.StatusUnprocessableEntity, "MySync — confirmation needed",
+			r.dedupePreviewBody(plan, version, sessionCSRFToken(sessionToken), "confirm-needed"))
 		return
 	}
 

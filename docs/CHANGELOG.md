@@ -5,6 +5,16 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
+## [Server 1.4.1] — 2026-12-23
+
+- Dedupe no longer refuses trees where exact duplicates are more than
+  half the nodes — that is exactly what repeated past duplication looks
+  like. The preview now shows before/after node counts and sample
+  groups, and removal above 50% requires explicit confirmation
+  (checkbox + typed REMOVE), enforced server-side. Backup JSON and
+  tombstones unchanged; counting verified exact on synthetic
+  massively-duplicated trees (no nested double-count).
+
 ## [1.4.0] — 2026-12-22
 
 Joint extension + server release (one combined GitHub Release).

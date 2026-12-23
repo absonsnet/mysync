@@ -168,6 +168,7 @@ func noticeHTML(msg string) string {
 		"dedupe-done":    "Duplicates removed. Your browsers will drop their copies on the next sync, and a backup of what was removed is listed below.",
 		"dedupe-none":    "No exact duplicates to remove.",
 		"changed":        "Your bookmarks changed since that preview, so nothing was removed. Review the updated list below.",
+		"confirm-needed": "Nothing was removed: removing more than half the tree needs the checkbox and typed confirmation at the bottom.",
 		"device-revoked": "Device revoked. It can no longer sync and would need to pair again.",
 		"signed-out":     "You have been signed out.",
 	}
@@ -428,11 +429,14 @@ func (r *Router) accountPage(w http.ResponseWriter, req *http.Request) {
 
 	b.WriteString(`<h2 id="duplicates">Duplicate bookmarks</h2>`)
 	switch {
-	case plan.Abort:
-		fmt.Fprintf(&b, `<p class="note">Exact duplicates would remove more than half of `+
-			`your tree (%d of %d nodes), so dedupe will refuse to run — the synced `+
-			`tree may be damaged. <a href="/account/dedupe">See the details</a>.</p>`,
-			len(plan.RemovedNodes), plan.TotalNodes)
+	case plan.NeedsExtraConfirm:
+		fmt.Fprintf(&b, `<p class="note"><strong>%d exact duplicates</strong> — more than `+
+			`half of your tree (%d nodes, leaving %d). That is what repeated `+
+			`duplication over time looks like. Review the groups and confirm `+
+			`explicitly to clean up.</p>`+
+			`<div class="actions"><a class="btn" href="/account/dedupe">Review duplicates</a></div>`,
+			len(plan.RemovedNodes), plan.TotalNodes,
+			plan.TotalNodes-len(plan.RemovedNodes))
 	case len(plan.RemovedNodes) > 0:
 		fmt.Fprintf(&b, `<p class="note"><strong>%d exact duplicates</strong> can be removed `+
 			`safely, and %d URLs are kept for your review (same URL in different `+

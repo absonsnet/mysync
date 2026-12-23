@@ -65,8 +65,8 @@ func TestPlanDedupeTierABookmarks(t *testing.T) {
 	if len(plan.TierB) != 0 {
 		t.Errorf("TierB = %+v, want none after Tier A", plan.TierB)
 	}
-	if plan.Abort {
-		t.Error("plan must not abort")
+	if plan.NeedsExtraConfirm {
+		t.Error("plan must not need extra confirm")
 	}
 }
 
@@ -135,7 +135,7 @@ func TestPlanDedupeRootsUntouched(t *testing.T) {
 	}
 }
 
-func TestPlanDedupeAbortOverHalf(t *testing.T) {
+func TestPlanDedupeNeedsExtraConfirmOverHalf(t *testing.T) {
 	nodes := []models.BookmarkNode{
 		folder("root", "", "Bookmarks bar", 0),
 		folder("f1", "root", "Dupes", 0),
@@ -148,8 +148,8 @@ func TestPlanDedupeAbortOverHalf(t *testing.T) {
 	if len(plan.RemovedNodes) != 9 {
 		t.Fatalf("removed %d, want 9", len(plan.RemovedNodes))
 	}
-	if !plan.Abort {
-		t.Error("removing 9 of 12 nodes must abort")
+	if !plan.NeedsExtraConfirm {
+		t.Error("removing 9 of 12 nodes must need extra confirm")
 	}
 }
 
@@ -195,4 +195,55 @@ func TestPlanDedupeFolderMergeAfterBookmarkDedupe(t *testing.T) {
 			t.Errorf("%s must survive", id)
 		}
 	}
+}
+
+func TestPlanDedupeMassiveFolderDuplicationCounting(t *testing.T) {
+	// One folder subtree (folder + subfolder + 3 bookmarks = 5 nodes)
+	// duplicated 27 times under the root, plus root itself.
+	// Total = 1 + 27*5 = 136; survivors = 1 + 5 = 6; removed = 130.
+	nodes := []models.BookmarkNode{folder("root", "", "Bookmarks bar", 0)}
+	for c := 0; c < 27; c++ {
+		p := "c" + itoa(c) + "-"
+		nodes = append(nodes,
+			folder(p+"f", "root", "News", c),
+			folder(p+"sub", p+"f", "Tech", 0),
+			bookmark(p+"b1", p+"sub", "A", "https://a.example/", 0),
+			bookmark(p+"b2", p+"sub", "B", "https://b.example/", 1),
+			bookmark(p+"b3", p+"f", "C", "https://c.example/", 1),
+		)
+	}
+	plan := planDedupe(nodes)
+	if plan.TotalNodes != 136 {
+		t.Fatalf("total %d, want 136", plan.TotalNodes)
+	}
+	if len(plan.RemovedNodes) != 130 {
+		t.Errorf("removed %d, want exactly 130 (no double-count of nested descendants)", len(plan.RemovedNodes))
+	}
+	if len(plan.RemovedIDs) != len(plan.RemovedNodes) {
+		t.Errorf("removed IDs %d != removed nodes %d (duplicate entries)", len(plan.RemovedIDs), len(plan.RemovedNodes))
+	}
+	survivors := plan.TotalNodes - len(plan.RemovedNodes)
+	if survivors != 6 {
+		t.Errorf("survivors %d, want 6", survivors)
+	}
+	if !plan.NeedsExtraConfirm {
+		t.Error("removing 130 of 136 must need extra confirm")
+	}
+	for _, id := range []string{"root", "c0-f", "c0-sub", "c0-b1", "c0-b2", "c0-b3"} {
+		if plan.RemovedIDs[id] {
+			t.Errorf("survivor %s wrongly removed", id)
+		}
+	}
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	s := ""
+	for i > 0 {
+		s = string(rune('0'+i%10)) + s
+		i /= 10
+	}
+	return s
 }

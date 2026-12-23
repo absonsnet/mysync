@@ -568,19 +568,26 @@ func TestDedupeEndToEnd(t *testing.T) {
 	}
 }
 
-func TestDedupeAbortOverHalf(t *testing.T) {
+func TestDedupeMassiveDuplicationNeedsExtraConfirm(t *testing.T) {
 	server := webServer(t)
 	defer server.Close()
 	defer server.DB.Close()
-	email := "abort@example.com"
-	device := makeDevice(t, server, email, "Abort Device", "chrome")
+	email := "massive@example.com"
+	device := makeDevice(t, server, email, "Massive Device", "chrome")
 
+	// 300 unique bookmarks, each present 27 times in the same folder:
+	// 2 + 8100 = 8102 nodes, 7800 exact duplicates, 302 survivors.
 	tree := []models.BookmarkNode{
 		wFolder("root", "", "Bookmarks bar", 0),
-		wFolder("f1", "root", "Dupes", 0),
+		wFolder("f1", "root", "All", 0),
 	}
-	for i := 0; i < 10; i++ {
-		tree = append(tree, wBookmark(fmt.Sprintf("b%d", i), "f1", "Example", "https://example.com/", i))
+	for u := 0; u < 300; u++ {
+		for c := 0; c < 27; c++ {
+			tree = append(tree, wBookmark(
+				fmt.Sprintf("u%d-c%d", u, c), "f1",
+				fmt.Sprintf("Site %d", u),
+				fmt.Sprintf("https://site%d.example/", u), u*27+c))
+		}
 	}
 	if status, out := putTree(t, server, device.DeviceToken, 0, tree); status != http.StatusOK {
 		t.Fatalf("seed PUT status=%d out=%v", status, out)
@@ -588,24 +595,78 @@ func TestDedupeAbortOverHalf(t *testing.T) {
 	session := loginWeb(t, server, email)
 
 	_, _, body := doReq(t, "GET", server.URL+"/account/dedupe", nil, session)
-	if !strings.Contains(body, "refusing to run") {
-		t.Errorf("preview does not warn about abort: %.400q", body)
+	for _, want := range []string{"8102 nodes", "7800", "302 nodes",
+		`name="confirm_massive"`, `name="confirm_text"`,
+		`action="/account/dedupe/apply"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("preview missing %q", want)
+		}
 	}
-	if strings.Contains(body, `action="/account/dedupe/apply"`) {
-		t.Error("aborting preview must not offer the apply form")
-	}
+	csrf := formCSRF(t, body)
 
-	// Even a hand-crafted apply POST is refused and changes nothing.
-	_, _, acctBody := doReq(t, "GET", server.URL+"/account", nil, session)
+	// Plain submit without the extra confirmation: rejected, no change.
 	status, _, _ := doReq(t, "POST", server.URL+"/account/dedupe/apply",
-		url.Values{"csrf": {formCSRF(t, acctBody)}, "version": {"1"}}, session)
+		url.Values{"csrf": {csrf}, "version": {"1"}}, session)
 	if status != http.StatusUnprocessableEntity {
-		t.Errorf("apply over-half: status=%d, want 422", status)
+		t.Errorf("apply without extra confirm: status=%d, want 422", status)
+	}
+	// Checkbox without typed text: also rejected.
+	status, _, _ = doReq(t, "POST", server.URL+"/account/dedupe/apply",
+		url.Values{"csrf": {csrf}, "version": {"1"}, "confirm_massive": {"yes"}}, session)
+	if status != http.StatusUnprocessableEntity {
+		t.Errorf("apply checkbox-only: status=%d, want 422", status)
 	}
 	view := getTree(t, server, device.DeviceToken)
-	if len(view.Nodes) != 12 || view.Version != 1 || len(view.Tombstones) != 0 {
-		t.Errorf("aborted dedupe changed state: %d nodes, version %d, tombstones %v",
-			len(view.Nodes), view.Version, view.Tombstones)
+	if len(view.Nodes) != 8102 || view.Version != 1 || len(view.Tombstones) != 0 {
+		t.Fatalf("rejected dedupe changed state: %d nodes, version %d, tombstones %d",
+			len(view.Nodes), view.Version, len(view.Tombstones))
+	}
+
+	// Full explicit confirmation: applies, survivors exact.
+	status, header, _ := doReq(t, "POST", server.URL+"/account/dedupe/apply",
+		url.Values{"csrf": {csrf}, "version": {"1"},
+			"confirm_massive": {"yes"}, "confirm_text": {"REMOVE"}}, session)
+	if status != http.StatusSeeOther || header.Get("Location") != "/account?msg=dedupe-done" {
+		t.Fatalf("confirmed apply status=%d location=%q", status, header.Get("Location"))
+	}
+	view = getTree(t, server, device.DeviceToken)
+	if len(view.Nodes) != 302 {
+		t.Errorf("survivors %d, want 302", len(view.Nodes))
+	}
+	if len(view.Tombstones) != 7800 {
+		t.Errorf("tombstones %d, want 7800", len(view.Tombstones))
+	}
+	ids := nodeIDs(view.Nodes)
+	for _, kept := range []string{"root", "f1", "u0-c0", "u299-c0"} {
+		if !ids[kept] {
+			t.Errorf("survivor %s missing", kept)
+		}
+	}
+	if ids["u0-c1"] || ids["u299-c26"] {
+		t.Error("duplicate copies survived")
+	}
+
+	// Backup JSON records every removed node.
+	_, _, acctBody := doReq(t, "GET", server.URL+"/account", nil, session)
+	dlRe := regexp.MustCompile(`href="(/account/dedupe/runs/[0-9a-f-]+/download)"`)
+	dm := dlRe.FindStringSubmatch(acctBody)
+	if dm == nil {
+		t.Fatalf("account page lists no dedupe backup")
+	}
+	status, _, body = doReq(t, "GET", server.URL+dm[1], nil, session)
+	if status != http.StatusOK {
+		t.Fatalf("backup download status=%d", status)
+	}
+	var backup struct {
+		RemovedCount int                   `json:"removed_count"`
+		Removed      []models.BookmarkNode `json:"removed"`
+	}
+	if err := json.Unmarshal([]byte(body), &backup); err != nil {
+		t.Fatalf("backup JSON: %v", err)
+	}
+	if backup.RemovedCount != 7800 || len(backup.Removed) != 7800 {
+		t.Errorf("backup removed_count=%d len=%d, want 7800/7800",
+			backup.RemovedCount, len(backup.Removed))
 	}
 }
 
