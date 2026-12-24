@@ -171,7 +171,7 @@ template.
 | `SERVER_ADDRESS` | `:8787` | Listen address. Bind `127.0.0.1:8787` when a reverse proxy fronts it. |
 | `DATABASE_URL` | `./data/mysync.db` | SQLite database file path (SQLite only; no PostgreSQL support). |
 | `JWT_SECRET` | *(required)* | Signs device tokens. 32+ characters recommended; under 32 logs a startup warning, under 16 refuses to start. Rotating it unpairs every device. |
-| `DOMAIN` | *(empty)* | Public hostname used in magic-link URLs, e.g. `mysync.example.com`. |
+| `DOMAIN` | *(empty)* | Public hostname used in emailed sign-in links, e.g. `mysync.example.com`. **Required when SMTP is enabled** — without it credential email fails closed (`503`) rather than trusting the request `Host` header. |
 | `BOOTSTRAP_EMAIL` | `admin@localhost` | Identity attached to the first-boot bootstrap invite. |
 | `ALLOWED_ORIGINS` | *(empty)* | Extra CORS origins (comma-separated). Browser-extension origins (`chrome-extension://`, `moz-extension://`) are always allowed, so the extension needs nothing listed. Empty does **not** mean allow-all; a literal `*` is ignored outside dev mode with a startup warning. |
 | `DEV_MODE` | `false` | **Local only.** Magic-link pairs any email instantly. Never enable publicly. |

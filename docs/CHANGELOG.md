@@ -7,6 +7,13 @@ Changelog.
 
 ## [Unreleased]
 
+- Credential email now fails closed when SMTP is enabled but `DOMAIN`
+  is unset: device magic links and web sign-in links are refused
+  (`503`, no token minted) instead of building the emailed link from
+  the request `Host` header, which an attacker can poison. The server
+  still starts and sync/pairing/invite paths keep working; set
+  `DOMAIN` to the public hostname to enable email sign-in. `DEV_MODE`
+  is unaffected (it signs in directly and never emails).
 - Fixed a revoked-token error loop: manual sync no longer rotates a
   fresh device token (rotation revoked the old token under the popup/
   options/realtime, whose in-flight calls then failed "revoked" and
@@ -17,7 +24,7 @@ Changelog.
   device cap (`MAX_DEVICES_PER_USER`, default 50), pairing codes are
   unique across accounts (no cross-account redemption), placeholder
   `JWT_SECRET` refuses to start, startup warning when SMTP is on but
-  `DOMAIN` is unset (emailed links would trust the Host header),
+  `DOMAIN` is unset (credential email now fails closed, see above),
   bookmark-tree depth cap with linear-time validation (deep-chain
   freeze), snapshot timestamps clamped like events, shared-link
   pending cap + expired sweep, owner-only DB file permissions,

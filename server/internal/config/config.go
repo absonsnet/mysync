@@ -127,12 +127,13 @@ func (c *Config) Validate() error {
 	if c.QuotaLimitMB < 0 || c.QuotaLimitMB > 1024*1024 {
 		return fmt.Errorf("QUOTA_LIMIT_MB out of range")
 	}
-	if !c.DevMode && c.SMTPHost != "" && strings.TrimSpace(c.Domain) == "" {
-		// Emailed credential links would be built from the request Host
-		// header, which an attacker can poison. Warn loudly rather than
-		// refuse to start (existing deployments may rely on the proxy
-		// Host); set DOMAIN to the public hostname to close this.
-		log.Printf("WARNING: SMTP is enabled but DOMAIN is unset; emailed sign-in links use the request Host header, which can be poisoned. Set DOMAIN to this server's public hostname.")
+	if !c.DevMode && c.IsSMTPEnabled() && strings.TrimSpace(c.Domain) == "" {
+		// Emailed credential links must never be built from the request
+		// Host header, which an attacker can poison. The server still
+		// starts (sync, pairing codes and invite tokens keep working),
+		// but credential email fails closed with 503 until DOMAIN is
+		// set to the public hostname.
+		log.Printf("WARNING: SMTP is enabled but DOMAIN is unset; emailed sign-in links are refused (503) until DOMAIN is set to this server's public hostname.")
 	}
 
 	// Warn loudly below 32 chars but do not refuse to start: an existing
@@ -257,4 +258,16 @@ func (c *Config) IsSMTPEnabled() bool {
 		return false
 	}
 	return true
+}
+
+// CredentialEmailConfigured reports whether credential-bearing email
+// (device magic links and web sign-in links) may be sent: SMTP must be
+// configured AND DOMAIN must name this server's public hostname, because
+// the emailed link is built from DOMAIN. Without DOMAIN the only
+// alternative would be the request Host header, which an attacker can
+// poison to point a victim's sign-in link at a hostile host — so sending
+// fails closed instead. DEV_MODE never reaches the email path (it signs
+// in directly), so it does not relax this check.
+func (c *Config) CredentialEmailConfigured() bool {
+	return c.IsSMTPEnabled() && strings.TrimSpace(c.Domain) != ""
 }

@@ -223,3 +223,36 @@ func TestLoadTokenTTLNonPositiveFallsBack(t *testing.T) {
 		t.Errorf("TOKEN_TTL=1h: TokenTTL=%v, want 1h", cfg.TokenTTL)
 	}
 }
+
+func TestCredentialEmailConfigured(t *testing.T) {
+	base := Config{
+		SMTPHost:     "smtp.example.com",
+		SMTPUsername: "relay@example.com",
+		SMTPPassword: "real-password",
+		Domain:       "mysync.example.com",
+	}
+	if !base.CredentialEmailConfigured() {
+		t.Fatal("SMTP + DOMAIN should allow credential email")
+	}
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"DOMAIN unset", func(c *Config) { c.Domain = "" }},
+		{"DOMAIN blank", func(c *Config) { c.Domain = "  " }},
+		{"SMTP unset", func(c *Config) { c.SMTPHost = "" }},
+		{"placeholder SMTP", func(c *Config) { c.SMTPUsername = "your-email@gmail.com" }},
+		// DEV_MODE signs in directly and never emails, so it must not
+		// relax the gate if the email path is ever reached.
+		{"DEV_MODE without DOMAIN", func(c *Config) { c.DevMode = true; c.Domain = "" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			tc.mutate(&cfg)
+			if cfg.CredentialEmailConfigured() {
+				t.Errorf("CredentialEmailConfigured with %s = true, want false (fail closed)", tc.name)
+			}
+		})
+	}
+}

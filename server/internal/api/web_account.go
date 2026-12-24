@@ -210,9 +210,10 @@ func (r *Router) loginPage(w http.ResponseWriter, req *http.Request) {
 <p class="tagline">See your paired devices, check your bookmark counts,
 and remove duplicate bookmarks. We'll email you a sign-in link — no
 password, and the link can't pair a browser.</p>`
-	if !r.config.DevMode && !r.config.IsSMTPEnabled() {
+	if !r.config.DevMode && !r.config.CredentialEmailConfigured() {
 		body += `<div class="alert">Email sign-in is not configured on this server,
-so the account page can't be opened. Ask the server operator to set up SMTP.</div>`
+so the account page can't be opened. Ask the server operator to finish the
+email setup (SMTP and DOMAIN).</div>`
 	} else {
 		body += fmt.Sprintf(`
 <form method="post" action="/login" class="actions">
@@ -267,10 +268,16 @@ func (r *Router) loginRequest(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	// Fail closed without SMTP, exactly like device magic links: never
-	// return a token to whoever typed an email address.
-	if !r.config.IsSMTPEnabled() {
+	// return a token to whoever typed an email address. DOMAIN is
+	// required for the same reason — the emailed link is built from it,
+	// never from the request Host header. Checked before minting so no
+	// orphan token is left behind.
+	if !r.config.CredentialEmailConfigured() {
+		if r.config.IsSMTPEnabled() {
+			log.Printf("web login refused: SMTP enabled but DOMAIN unset")
+		}
 		writePage(w, http.StatusServiceUnavailable, "MySync — sign in",
-			errorBody("Email sign-in is not configured on this server. Ask the server operator to set up SMTP."))
+			errorBody("Email sign-in is not configured on this server. Ask the server operator to finish the email setup (SMTP and DOMAIN)."))
 		return
 	}
 	token, err := r.authService.GenerateWebLoginToken(email)
@@ -289,7 +296,16 @@ once.</p>
 		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Sign-in failed. Try again."))
 		return
 	}
-	link := r.buildURL(req, "/login/verify", token) + "&next=" + url.QueryEscape(safeNext(req.FormValue("next")))
+	link := r.buildURL(req, "/login/verify", token)
+	if link == "" {
+		// Backstop: buildURL refuses without DOMAIN outside DEV_MODE.
+		// The pre-mint check above should make this unreachable.
+		log.Printf("web login refused: no DOMAIN to build emailed link from")
+		writePage(w, http.StatusServiceUnavailable, "MySync — sign in",
+			errorBody("Email sign-in is not configured on this server. Ask the server operator to finish the email setup (SMTP and DOMAIN)."))
+		return
+	}
+	link += "&next=" + url.QueryEscape(safeNext(req.FormValue("next")))
 	if err := r.mailer.SendWebLoginLink(email, link); err != nil {
 		// No recipient address in logs.
 		log.Printf("send web login email: %v", err)
