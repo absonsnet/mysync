@@ -2051,3 +2051,27 @@ details.history-tree-tab .history-timeline-tree {
   color: var(--accent);
 }
 
+
+/* ---------- Polish pass (audit Dec 24) ---------- */
+.section { box-shadow: 0 1px 4px rgba(0,0,0,.04); }
+.tab-button { position: relative; border-radius: var(--radius-md); }
+.tab-button.active::before {
+  content: ''; position: absolute; left: 0; top: 20%; bottom: 20%;
+  width: 3px; border-radius: 999px; background: var(--accent);
+}
+.auth-banner { border-left: 4px solid var(--danger); }
+.auth-banner-title { font-weight: 600; color: var(--danger); }
+.auth-banner-hint { font-size: var(--text-sm); color: var(--ink-muted); line-height: 1.5; max-width: 62ch; }
+button:focus-visible, input:focus-visible, select:focus-visible,
+a:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+.primary-btn:active, .secondary-btn:active, .danger-btn:active { transform: translateY(1px); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
+@media (max-width: 560px) {
+  .container { padding: var(--space-4) var(--space-3) var(--space-8); }
+  .section { padding: var(--space-4); }
+  .header { flex-wrap: wrap; gap: var(--space-3); }
+}

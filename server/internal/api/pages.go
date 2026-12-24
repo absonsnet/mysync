@@ -72,6 +72,19 @@ h2{font-size:1.08rem;margin:1.6rem 0 .55rem}
 .signout{margin-top:1.8rem}
 .choice{display:block;padding:.3rem 0 .3rem 1.5rem;text-indent:-1.5rem;cursor:pointer}
 .choice input{margin:0 .45rem 0 .1rem}
+body{background:linear-gradient(180deg,var(--bg),var(--card) 140%)}
+.card{box-shadow:0 18px 44px rgba(16,32,56,.14)}
+.btn{transition:background .15s,border-color .15s,transform .05s}
+.btn:active{transform:translateY(1px)}
+.btn:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.alert{border-left:4px solid var(--warn-text)}
+.alert.ok{border-left-color:var(--ok)}
+h2{padding-bottom:.35rem;border-bottom:1px solid var(--border)}
+.row:hover{background:var(--bg)}
+.choice{border:1px solid var(--border);border-radius:10px;padding:.55rem .8rem .55rem 2.2rem;margin:.4rem 0;background:var(--bg)}
+.choice:hover{border-color:var(--accent)}
+@media (max-width:34rem){body{padding:.75rem}.card{padding:1.5rem 1.1rem}.row{flex-direction:column;align-items:flex-start;gap:.45rem}.tokenrow{flex-direction:column}.tokenrow button{width:100%}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
 `
 
 func writePage(w http.ResponseWriter, status int, title, body string) {
