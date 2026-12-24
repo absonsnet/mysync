@@ -104,8 +104,21 @@ jobs:
           item="publishers/${CHROME_PUBLISHER_ID}/items/${CHROME_EXTENSION_ID}"
           auth="Authorization: Bearer ${access_token}"
 
+          # curl -sf hides the error body; capture status + body so a
+          # store rejection is diagnosable from the log alone.
+          api() {
+            local out status
+            out="$(mktemp)"
+            status="$(curl -sS -o "$out" -w '%{http_code}' "$@")" || status="000"
+            echo "HTTP $status" >&2
+            cat "$out" >&2; echo >&2
+            cat "$out"
+            rm -f "$out"
+            [ "$status" -ge 200 ] && [ "$status" -lt 300 ]
+          }
+
           echo "Uploading mysync-chrome-${VERSION}.zip"
-          upload="$(curl -sf -X POST -H "$auth" -H 'Content-Type: application/zip' \
+          upload="$(api -X POST -H "$auth" -H 'Content-Type: application/zip' \
             -T "dist/mysync-chrome-${VERSION}.zip" \
             "https://chromewebstore.googleapis.com/upload/v2/${item}:upload")"
           echo "$upload" | jq .
@@ -123,9 +136,13 @@ jobs:
           fi
 
           echo "Submitting for publish (100% on approval)"
-          publish="$(curl -sf -X POST -H "$auth" -H 'Content-Type: application/json' \
+          publish="$(api -X POST -H "$auth" -H 'Content-Type: application/json' \
             -d '{"publishType":"DEFAULT_PUBLISH","deployInfos":[{"deployPercentage":100}],"skipReview":false,"blockOnWarnings":false}' \
-            "https://chromewebstore.googleapis.com/v2/${item}:publish")"
+            "https://chromewebstore.googleapis.com/v2/${item}:publish")" || {
+            echo "Chrome publish submission failed; HTTP status and body above."
+            echo "Common cause: new permissions need Privacy practices justifications in the dashboard, or a previous submission is still pending."
+            exit 1
+          }
           echo "$publish" | jq .
 
   firefox:
