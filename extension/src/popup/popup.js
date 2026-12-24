@@ -444,6 +444,10 @@ class PopupController {
     try {
       const tabs = await ext.tabs.query({ active: true, currentWindow: true });
       const tab = tabs && tabs[0];
+      if (tab && tab.incognito) {
+        this.showError('Links from incognito/private windows are never sent.');
+        return;
+      }
       if (!tab || !MySyncPolicy.isSyncableUrl(tab.url || '')) {
         this.showError('Only http/https tabs can be sent to a device.');
         return;

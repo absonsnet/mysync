@@ -88,11 +88,24 @@
     }, this.debounceMs);
   }
 
-  async performSync(options = {}) {
-    if (this.isSyncing) {
+  performSync(options = {}) {
+    // Single-flight, claimed synchronously before any await: checking
+    // isSyncing here but setting it after config/refresh reads let
+    // concurrent alarm/fast-loop/realtime/manual syncs all enter
+    // doSync and race uploads, queue removal and version state.
+    if (this._syncInFlight) {
       logger.log('Sync already in progress, skipping');
-      return { skipped: true };
+      return Promise.resolve({ skipped: true });
     }
+    this.isSyncing = true;
+    this._syncInFlight = this._performSync(options).finally(() => {
+      this._syncInFlight = null;
+      this.isSyncing = false;
+    });
+    return this._syncInFlight;
+  }
+
+  async _performSync(options = {}) {
 
     const config = await this.storage.getConfig();
     if (!config.serverUrl || !config.deviceToken) {
@@ -154,7 +167,6 @@
     this._forceFullSync = options.full === true || !!(priorState && priorState.authState);
 
     logger.log('Starting sync...');
-    this.isSyncing = true;
 
     try {
       const result = await this.doSync();
@@ -248,7 +260,6 @@
       };
     } finally {
       this._forceFullSync = false;
-      this.isSyncing = false;
     }
   }
 
@@ -290,49 +301,35 @@
     /** When true, tab events were POSTed and ack'd this pass — skip chrome.history backfill to avoid duplicate rows. */
     let skipHistoryBackfillThisSync = false;
     if (nQueued > 0) {
-      const eventsResponse = await this.apiClient.uploadEvents({
-        events: queuedEvents
-      });
-
-      const applied = eventsResponse.appliedCount;
-      const conflicts = eventsResponse.conflictsCreated;
-      result.eventsSynced = applied;
-      this.updateServerVersion(eventsResponse.serverVersion);
-
-      const failedEvents = eventsResponse.failedEvents || [];
-      if (failedEvents.length > 0) {
-        // Server stored everything except these. Keep only the retryable
-        // failures queued; non-retryable ones (unknown type etc.) are
-        // dropped so they cannot wedge the queue forever.
-        const keepIndexes = failedEvents.filter((f) => f.retryable).map((f) => f.index);
-        const kept = await this.tabManager.removeUploadedEvents(queuedEvents, keepIndexes);
-        result.eventsFailed = failedEvents.length;
-        logger.warn('[MySync:sync] server failed some events; kept retryable in queue', {
-          failed: failedEvents.length,
-          keptInQueue: kept
-        });
-        skipHistoryBackfillThisSync = true;
-      } else if (eventsResponse.acknowledged) {
-        await this.tabManager.removeUploadedEvents(queuedEvents, []);
-        skipHistoryBackfillThisSync = true;
+      // Chunked upload: one poison event or an oversized batch must not
+      // fail every sync before snapshot/remote/history ever run.
+      // Acknowledged chunks are removed as they land; a failing chunk
+      // aborts the sync with earlier progress kept.
+      const CHUNK = 100;
+      let totalApplied = 0;
+      let totalFailed = 0;
+      for (let at = 0; at < queuedEvents.length; at += CHUNK) {
+        const chunk = queuedEvents.slice(at, at + CHUNK);
+        const eventsResponse = await this.apiClient.uploadEvents({ events: chunk });
+        totalApplied += eventsResponse.appliedCount || 0;
+        this.updateServerVersion(eventsResponse.serverVersion);
+        const failedEvents = eventsResponse.failedEvents || [];
+        if (failedEvents.length > 0) {
+          const keepIndexes = failedEvents.filter((f) => f.retryable).map((f) => f.index);
+          await this.tabManager.removeUploadedEvents(chunk, keepIndexes);
+          totalFailed += failedEvents.length;
+          skipHistoryBackfillThisSync = true;
+        } else if (eventsResponse.acknowledged) {
+          await this.tabManager.removeUploadedEvents(chunk, []);
+          skipHistoryBackfillThisSync = true;
+        }
       }
-
-      if (applied === 0 && nQueued > 0 && eventsResponse.acknowledged && failedEvents.length === 0) {
-        logger.info(
-          '[MySync:history] doSync: event upload acknowledged; no new history row (server dedup / no-op)',
-          { queued: nQueued, conflicts }
-        );
-      } else if (applied > 0) {
-        logger.info('[MySync:history] doSync:queue cleared after upload', {
-          queued: nQueued,
-          applied,
-          conflicts
+      result.eventsSynced = totalApplied;
+      if (totalFailed > 0) {
+        result.eventsFailed = totalFailed;
+        logger.warn('[MySync:sync] server failed some events; retryable kept in queue', {
+          failed: totalFailed
         });
-      } else {
-        logger.warn(
-          '[MySync:history] 0 events applied, queue not cleared — check service worker + server',
-          { queued: nQueued, acknowledged: eventsResponse.acknowledged }
-        );
       }
     }
 

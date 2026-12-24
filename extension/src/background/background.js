@@ -1219,6 +1219,14 @@ class BackgroundService {
     if (!targetDeviceId) {
       return;
     }
+    if (tab && tab.incognito) {
+      await this.showSharedLinkNotification(
+        `mysync-send-link-failed:${Date.now()}`,
+        'MySync',
+        'Links from incognito/private windows are never sent.'
+      );
+      return;
+    }
     const link = MySyncPolicy.sharedLinkFromContext(info, tab);
     if (!link) {
       await this.showSharedLinkNotification(

@@ -730,6 +730,12 @@
     async buildNodesForServer() {
       const maps = await this.storage.getBookmarkIdMaps();
       const tree = await this.ext.bookmarks.getTree();
+      if (!Array.isArray(tree) || tree.length === 0 ||
+          !tree.some((n) => n && Array.isArray(n.children))) {
+        // Malformed/unreadable local tree must never become a
+        // roots-only upload that wipes the account tree.
+        throw new Error('Local bookmark tree could not be read; upload aborted');
+      }
       const out = [];
       let nativeToUUID = { ...(maps.nativeToUUID || {}) };
       let uuidToNative = { ...(maps.uuidToNative || {}) };
@@ -984,6 +990,24 @@
           base_version: st.lastServerVersion != null ? st.lastServerVersion : 0,
           nodes
         };
+      }
+      // Roots-only upload after a previously non-empty base is far
+      // more likely a broken local tree than "deleted everything";
+      // refuse rather than wipe the account (allow_empty would let
+      // it through server-side).
+      const bodyHasContent = (body.nodes || []).some(
+        (n) => n && !isRootUUID(n.id)
+      );
+      const baseHasContent = (st.lastServerNodes || []).some(
+        (n) => n && !isRootUUID(n.id)
+      );
+      if (!bodyHasContent && baseHasContent) {
+        await this.storage.setBookmarkSyncState({
+          lastError: 'roots_only_push_blocked'
+        });
+        throw new Error(
+          'Local bookmark tree looks empty while the server has bookmarks; upload blocked to protect the account tree'
+        );
       }
       let res;
       let stored = body.nodes;
@@ -1702,6 +1726,10 @@
 
     async _applyFromServer(version, nodes, opts) {
       const deleteOrphans = opts && opts.deleteOrphans;
+      // User explicitly chose the server copy at the conflict prompt:
+      // sweep guards must not re-park that choice (trash capture in
+      // _removeDoomed still applies).
+      const forceSweep = !!(opts && opts.forceSweep);
       // Tombstoned UUIDs are dropped before anything is created, adopted
       // or snapshotted as the merge base; a mapped local copy then falls
       // to the orphan sweep below (subject to its guards) instead of
@@ -1808,6 +1836,7 @@
         return (a.position || 0) - (b.position || 0);
       });
 
+      let applyFailures = 0;
       for (const n of ordered) {
         if (!n || !n.id) {
           continue;
@@ -1853,6 +1882,7 @@
                 try {
                   await this.ext.bookmarks.move(local, { parentId: parentIdForCreate, index: n.position || 0 });
                 } catch (e) {
+                  applyFailures++;
                   logger.warn('Bookmark move', e);
                 }
               } else if (!collapsedRootItem &&
@@ -1869,22 +1899,41 @@
                     index: n.position || 0
                   });
                 } catch (e) {
+                  applyFailures++;
                   logger.warn('Bookmark reorder', e);
                 }
               }
               try {
                 await this.ext.bookmarks.update(local, updates);
               } catch (e) {
+                applyFailures++;
                 logger.warn('Bookmark update', e);
               }
             } else {
-              await this._create(n, parentIdForCreate, n.position || 0, uuidToNative, nativeToUUID);
+              try {
+                await this._create(n, parentIdForCreate, n.position || 0, uuidToNative, nativeToUUID);
+              } catch (e) {
+                // One poison node must not abort the whole apply before
+                // maps/state persist (retry would duplicate/re-wedge).
+                applyFailures++;
+                logger.warn('Bookmark create', e);
+              }
             }
           } catch {
-            await this._create(n, parentIdForCreate, n.position || 0, uuidToNative, nativeToUUID);
+            try {
+              await this._create(n, parentIdForCreate, n.position || 0, uuidToNative, nativeToUUID);
+            } catch (e) {
+              applyFailures++;
+              logger.warn('Bookmark create', e);
+            }
           }
         } else {
-          await this._create(n, parentIdForCreate, n.position || 0, uuidToNative, nativeToUUID);
+          try {
+            await this._create(n, parentIdForCreate, n.position || 0, uuidToNative, nativeToUUID);
+          } catch (e) {
+            applyFailures++;
+            logger.warn('Bookmark create', e);
+          }
         }
       }
 
@@ -1918,7 +1967,7 @@
         // local id looks orphaned and the sweep deletes the entire profile.
         // Zero overlap is never a legitimate delete — surface it instead.
         // (Tombstoned copies are still removed: that deletion is explicit.)
-        if (mapped.length > 0 && overlap === 0 && otherDoomed.length > 0) {
+        if (!forceSweep && mapped.length > 0 && overlap === 0 && otherDoomed.length > 0) {
           logger.warn(
             'Bookmark orphan sweep aborted: server tree shares no ids with the local map',
             { local: mapped.length, server: serverSet.size }
@@ -1929,7 +1978,7 @@
             pendingConflict: { server_version: version, nodes, tombstones: [...tombstones] }
           });
           await this._removeDoomed(tombstonedDoomed, uuidToNative, nativeToUUID, protectedIds);
-        } else if (judgedMapped >= 10 && otherDoomed.length > judgedMapped / 2) {
+        } else if (!forceSweep && judgedMapped >= 10 && otherDoomed.length > judgedMapped / 2) {
           // The zero-overlap check above catches total divergence, but not a
           // bug that would take most of a tree with it. Anything past half
           // (of the non-tombstoned tree) is not a sync, it is an accident —
@@ -1968,11 +2017,14 @@
         // version. Without it a merge cannot tell a deletion from an addition.
         lastServerNodes: snapshotNodes(nodes),
         lastSyncedAt: Date.now(),
-        lastError: sweepError,
+        lastError: sweepError ||
+          (applyFailures > 0 ? `bookmark_apply_partial:${applyFailures}` : null),
         // A completed sweep resolves any conflict an earlier blocked
         // sweep parked; a still-blocked sweep keeps its parked conflict.
         ...(sweepError ? {} : { pendingConflict: null }),
-        localDirty: legacy.changed
+        // Partial apply: keep dirty so a later sync retries instead of
+        // treating divergence as the new clean base.
+        localDirty: legacy.changed || applyFailures > 0
       });
       if (legacy.changed) {
         // The server still holds the placeholder roots; upload the corrected
@@ -2269,7 +2321,8 @@
         const nodes = filterTombstoned(p.nodes || [], tombstones);
         const sv = p.serverVersion != null ? p.serverVersion : p.server_version;
         await this._applyGuarded(sv, p.nodes || [], {
-          deleteOrphans: (await this._deletePolicy()) === 'match_server',
+          deleteOrphans: true,
+          forceSweep: true,
           tombstones
         });
         const after = await this.storage.getBookmarkSyncState();
@@ -2281,7 +2334,10 @@
             : { pendingConflict: null, lastError: null }),
           lastServerNodes: snapshotNodes(nodes)
         });
-        return { ok: true };
+        const finalState = await this.storage.getBookmarkSyncState();
+        return finalState.pendingConflict
+          ? { ok: false, error: finalState.lastError || 'conflict_still_parked' }
+          : { ok: true };
       }
       if (choice === 'use_local' || choice === 'local') {
         // Choosing this at the prompt is the acknowledgement that unblocks the

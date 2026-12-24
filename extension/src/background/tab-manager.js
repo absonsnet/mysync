@@ -56,7 +56,11 @@
     // must not accumulate tab state that a later pairing would inherit.
     const config = await this.storage.getConfig();
     if (config.serverUrl && config.deviceToken) {
-      await this.captureCurrentSnapshot();
+      try {
+        await this.captureCurrentSnapshot();
+      } catch (e) {
+        logger.warn('Initial snapshot capture failed:', e);
+      }
     }
   }
 
@@ -192,8 +196,10 @@
       logger.log(`Captured snapshot of ${tabs.length} tabs`);
       return tabs;
     } catch (error) {
+      // Failure is NOT an empty snapshot: returning [] made sync upload
+      // allow_empty and clear this device's live tabs on the server.
       logger.error('Failed to capture tab snapshot:', error);
-      return [];
+      throw error;
     }
   }
 
@@ -289,9 +295,19 @@
         });
       }
 
+      // Cap field sizes so one poison event cannot make every upload
+      // fail server validation and wedge the whole queue.
+      const last = storedEvents[storedEvents.length - 1];
+      if (last) {
+        if (typeof last.title === 'string') last.title = last.title.slice(0, 512);
+        if (typeof last.url === 'string') last.url = last.url.slice(0, 8192);
+        if (typeof last.faviconUrl === 'string') last.faviconUrl = last.faviconUrl.slice(0, 2048);
+      }
       // Limit queue size to prevent unbounded growth
       if (storedEvents.length > 1000) {
-        storedEvents.splice(0, storedEvents.length - 1000);
+        const dropped = storedEvents.length - 1000;
+        storedEvents.splice(0, dropped);
+        logger.warn('[MySync:sync] tab-event queue full; dropped oldest', dropped, 'events');
       }
 
       await this.storage.setQueuedEvents(storedEvents);
