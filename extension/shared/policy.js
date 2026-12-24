@@ -513,9 +513,13 @@
     if (!storage || !authState) {
       return null;
     }
-    if (options.attemptedToken) {
+    const attemptedToken = options.attemptedToken ||
+      (options.error && options.error.attemptedToken) || null;
+    if (attemptedToken) {
       const config = await storage.getConfig();
-      if (config.deviceToken && config.deviceToken !== options.attemptedToken) {
+      if (config.deviceToken && config.deviceToken !== attemptedToken) {
+        // Failure was for a superseded token (rotation/re-pair landed
+        // meanwhile); it says nothing about the current pairing.
         return null;
       }
     }
@@ -555,9 +559,13 @@
    * (rotation revokes the old token server-side, so a failed request
    * leaves the current token untouched). Attempts are throttled via
    * config.lastTokenRefreshAttemptAt so a failing server is not hammered
-   * on every sync; options.forceHeal bypasses the throttle and the
-   * expiry schedule for explicit user action (manual sync, test
-   * connection, first auth-failure notice). One call makes at most one
+   * on every sync; options.forceHeal bypasses only the throttle (manual
+   * sync must not rotate a fresh token: rotation revokes the old token
+   * server-side, so every in-flight call from another context then fails
+   * device_revoked and the UI loops a re-pair error over a healthy
+   * pairing). options.serverExpired (the server itself said expired)
+   * also bypasses the local expiry schedule, for clock skew. One call
+   * makes at most one
    * refresh request. Returns the new config, or null when no refresh was
    * needed/performed. Auth-coded failures persist authState before
    * rethrowing, unless another context already rotated the token — then
@@ -571,6 +579,7 @@
       return apiClient._tokenRefreshInFlight;
     }
     const forceHeal = options.forceHeal === true;
+    const serverExpired = options.serverExpired === true;
     const run = (async () => {
       const config = await storage.getConfig();
       if (!config.serverUrl || !config.deviceToken) {
@@ -578,14 +587,19 @@
       }
       const expiryMs = configTokenExpiryMs(config);
       const expired = expiryMs != null && expiryMs <= Date.now();
-      if (!forceHeal) {
+      if (!serverExpired) {
         if (expiryMs == null) {
-          // Opaque token with no recorded expiry: nothing to schedule.
+          // Opaque token with no recorded expiry: nothing to schedule,
+          // and rotating it on every manual sync revokes it under the
+          // other contexts. A server expired verdict still heals above.
           return null;
         }
         if (!expired && expiryMs - Date.now() > TOKEN_REFRESH_WINDOW_MS) {
+          // Fresh token: never rotate, even on manual sync.
           return null;
         }
+      }
+      if (!forceHeal && !serverExpired) {
         const lastAttempt = Number(config.lastTokenRefreshAttemptAt) || 0;
         const minGap = expired ? TOKEN_HEAL_MIN_GAP_MS : TOKEN_REFRESH_MIN_GAP_MS;
         if (Date.now() - lastAttempt < minGap) {
@@ -650,7 +664,12 @@
 
   /** Force one heal/rotation attempt regardless of schedule/throttle. */
   async function healExpiredToken(storage, apiClient) {
-    return refreshTokenIfNeeded(storage, apiClient, { forceHeal: true });
+    // Only called after a server expired verdict (or an expired-token
+    // notice), so bypass the local schedule as well as the throttle.
+    return refreshTokenIfNeeded(storage, apiClient, {
+      forceHeal: true,
+      serverExpired: true
+    });
   }
 
   /**

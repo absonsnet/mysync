@@ -358,9 +358,15 @@ class OptionsController {
   async noteAuthFailure(error) {
     const config = await this.storage.getConfig();
     const authState = MySyncPolicy.classifyAuthError(error, config);
+    if (authState && error.attemptedToken && config.deviceToken &&
+        error.attemptedToken !== config.deviceToken) {
+      // Superseded token (rotation/re-pair): not a failure of the
+      // current pairing, do not banner or report it as one.
+      return null;
+    }
     if (authState) {
       await MySyncPolicy.persistAuthFailure(this.storage, authState, {
-        attemptedToken: config.deviceToken
+        attemptedToken: error.attemptedToken || config.deviceToken
       });
       await this.refreshAuthBanner();
     }

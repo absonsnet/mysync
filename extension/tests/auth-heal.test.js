@@ -164,6 +164,45 @@ describe('refreshTokenIfNeeded heal', () => {
     expect((await storage.getSyncState()).authState).toBeNull();
   });
 
+  test('manual-sync forceHeal does not rotate a fresh token', async () => {
+    // Regression: forceHeal used to rotate on every manual sync,
+    // revoking the old token under popup/options/realtime; their
+    // in-flight calls then failed device_revoked and looped a
+    // re-pair error over a healthy (re-paired) pairing.
+    const storage = await pairedStorage();
+    const apiClient = { configure: jest.fn(), refreshDeviceToken: jest.fn() };
+    expect(await policy.refreshTokenIfNeeded(storage, apiClient, {
+      forceHeal: true
+    })).toBeNull();
+    expect(apiClient.refreshDeviceToken).not.toHaveBeenCalled();
+    expect((await storage.getConfig()).deviceToken).toBe('old-token');
+  });
+
+  test('server expired verdict heals even if local expiry looks fresh', async () => {
+    const storage = await pairedStorage();
+    const apiClient = {
+      configure: jest.fn(),
+      refreshDeviceToken: jest.fn(async () => ({
+        device_token: 'new-token',
+        device_id: 'device-1',
+        expires_at: new Date(Date.now() + 100000).toISOString()
+      }))
+    };
+    const next = await policy.healExpiredToken(storage, apiClient);
+    expect(next.deviceToken).toBe('new-token');
+  });
+
+  test('persistAuthFailure ignores a superseded-token failure', async () => {
+    const storage = await pairedStorage();
+    await storage.setConfig({ deviceToken: 'new-token' });
+    const err = authError('device_revoked', 'revoked');
+    err.attemptedToken = 'old-token';
+    expect(await policy.persistAuthFailure(storage, 'revoked', {
+      error: err
+    })).toBeNull();
+    expect((await storage.getSyncState()).authState).toBeFalsy();
+  });
+
   test('fresh token is a no-op', async () => {
     const storage = await pairedStorage();
     const apiClient = { configure: jest.fn(), refreshDeviceToken: jest.fn() };
@@ -375,6 +414,58 @@ describe('performSync honest persistence', () => {
     expect(state.serverReachable).toBe(false);
     expect(state.lastServerError).toMatch(/Network error/);
     expect(state.authState).toBeNull();
+  });
+
+  test('revoke -> re-pair -> sync succeeds with no revoked loop', async () => {
+    const storage = await pairedStorage();
+    await storage.resetDerivedState({
+      clearPairing: true,
+      authState: 'revoked',
+      lastServerError: 'unpaired'
+    });
+    // Magic-link re-pair saves a fresh token and clears the banner.
+    await storage.setConfig({
+      serverUrl: 'https://sync.example.com',
+      deviceToken: 'repaired-token',
+      deviceId: 'device-2',
+      tokenExpiresAt: new Date(Date.now() + 10 * 365 * 24 * 3600 * 1000).toISOString()
+    });
+    await policy.clearAuthFailure(storage);
+    const apiClient = {
+      configure: jest.fn(),
+      rateLimitRemainingMs: () => 0,
+      observedServerEpoch: 'epoch-1',
+      refreshDeviceToken: jest.fn(),
+      uploadSnapshot: jest.fn(async () => ({ server_version: 7 })),
+      getCurrentTabs: jest.fn(async () => ({ devices: [] }))
+    };
+    const manager = makeSyncManager(storage, apiClient);
+    const result = await manager.performSync({ full: true, manual: true });
+    expect(result.error).toBeUndefined();
+    expect(result.authState).toBeUndefined();
+    // Manual sync must not rotate the fresh re-paired token.
+    expect(apiClient.refreshDeviceToken).not.toHaveBeenCalled();
+    const state = await storage.getSyncState();
+    expect(state.authState).toBeNull();
+    expect(state.lastServerError).toBeNull();
+  });
+
+  test('stale-token sync failure does not persist revoked state', async () => {
+    const storage = await pairedStorage();
+    await storage.setConfig({ deviceToken: 'new-token' });
+    await storage.setSyncState({ authState: 'revoked', lastServerError: 'stale' });
+    const err = authError('device_revoked', 'revoked');
+    err.attemptedToken = 'old-token';
+    const apiClient = {
+      configure: jest.fn(),
+      rateLimitRemainingMs: () => 0,
+      observedServerEpoch: 'epoch-1',
+      uploadSnapshot: jest.fn(async () => { throw err; })
+    };
+    const manager = makeSyncManager(storage, apiClient);
+    const result = await manager.performSync({ manual: true });
+    expect(result.authState).toBeNull();
+    expect((await storage.getSyncState()).authState).toBeNull();
   });
 
   test('successful sync clears a persisted auth failure', async () => {

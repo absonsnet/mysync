@@ -970,9 +970,19 @@ class PopupController {
       logger.warn('Failed to update quota info:', error);
       const config = await this.storage.getConfig();
       const authState = MySyncPolicy.classifyAuthError(error, config);
+      if (authState && error.attemptedToken && config.deviceToken &&
+          error.attemptedToken !== config.deviceToken && !this._quotaStaleRetried) {
+        // Token rotated/re-paired since this popup configured its
+        // client: adopt the stored pairing and retry once instead of
+        // showing a revoked banner over a healthy pairing.
+        this._quotaStaleRetried = true;
+        this.apiClient.configure(config.serverUrl, config.deviceToken);
+        this._lastQuotaData = null;
+        return this.updateQuotaInfo({ force: true });
+      }
       if (authState) {
         await MySyncPolicy.persistAuthFailure(this.storage, authState, {
-          attemptedToken: config.deviceToken
+          attemptedToken: error.attemptedToken || config.deviceToken
         });
         const status = await this.getSyncStatus();
         this.updateStatusIndicator(status);
@@ -1071,10 +1081,16 @@ class PopupController {
       } catch (directError) {
         this.hideLoading();
         const cfg = await this.storage.getConfig();
-        const authState = MySyncPolicy.classifyAuthError(directError, cfg);
+        let authState = MySyncPolicy.classifyAuthError(directError, cfg);
+        if (authState && directError.attemptedToken && cfg.deviceToken &&
+            directError.attemptedToken !== cfg.deviceToken) {
+          authState = null;
+          directError.message =
+            'Pairing changed during sync; press Sync again.';
+        }
         if (authState) {
           await MySyncPolicy.persistAuthFailure(this.storage, authState, {
-            attemptedToken: cfg.deviceToken
+            attemptedToken: directError.attemptedToken || cfg.deviceToken
           });
         } else {
           await this.storage.setSyncState({
