@@ -196,9 +196,18 @@
       // failures keep any existing authState until an authed success
       // clears it.
       const freshConfig = await this.storage.getConfig();
-      const authState = policy.classifyAuthError
+      let authState = policy.classifyAuthError
         ? policy.classifyAuthError(error, freshConfig)
         : null;
+      // A failure for a token that has since been replaced (rotation or
+      // re-pair landed while this sync was in flight) says nothing about
+      // the current pairing: do not persist a re-pair banner for it.
+      // The retry below re-proves the current token against the server.
+      const staleAuthFailure = !!(authState && error && error.attemptedToken &&
+        freshConfig.deviceToken && error.attemptedToken !== freshConfig.deviceToken);
+      if (staleAuthFailure) {
+        authState = null;
+      }
       const prior = await this.storage.getSyncState();
       const failureState = {
         lastServerError: authState && policy.authStateMessage
@@ -206,7 +215,9 @@
           : (error && error.message) || 'Sync failed',
         serverReachable: !!(error && (error.statusCode || error.status || authState)),
         lastHeartbeatAt: new Date().toISOString(),
-        authState: authState || (prior && prior.authState) || null
+        authState: staleAuthFailure
+          ? null
+          : authState || (prior && prior.authState) || null
       };
       if (authState) {
         failureState.lastAuthFailureAt = new Date().toISOString();

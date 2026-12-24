@@ -603,6 +603,13 @@ class BackgroundService {
               result.authState = MySyncPolicy.classifyAuthError
                 ? MySyncPolicy.classifyAuthError(e, config)
                 : null;
+              if (result.authState && e.attemptedToken) {
+                const nowConfig = await this.storage.getConfig();
+                if (nowConfig.deviceToken &&
+                    e.attemptedToken !== nowConfig.deviceToken) {
+                  result.authState = null;
+                }
+              }
             }
           }
           sendResponse({ success: true, result });
@@ -657,7 +664,7 @@ class BackgroundService {
               : null;
             if (authState && MySyncPolicy.persistAuthFailure) {
               await MySyncPolicy.persistAuthFailure(this.storage, authState, {
-                attemptedToken: bmConfig.deviceToken
+                attemptedToken: e.attemptedToken || bmConfig.deviceToken
               });
               await this.updateIconBadge();
             }

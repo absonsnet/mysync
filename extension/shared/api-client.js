@@ -445,6 +445,13 @@
             device_token_invalid: 'invalid'
           };
           err.authState = authStateByCode[errorBody.code] || null;
+          // Token actually presented, so callers can tell a failure for
+          // a superseded token from one for the current pairing instead
+          // of re-reading config after a rotation/re-pair landed.
+          const presentedHeader = headers.Authorization || headers.authorization || '';
+          err.attemptedToken = presentedHeader.startsWith('Bearer ')
+            ? presentedHeader.slice('Bearer '.length)
+            : null;
           err.deviceRevoked = err.authState === 'revoked';
           err.tokenExpired = err.authState === 'expired';
           // Notify the background so it can heal (expired) or tear down /
