@@ -665,22 +665,32 @@ class PopupController {
     headerDiv.setAttribute('tabindex', '0');
     headerDiv.setAttribute('aria-expanded', String(expanded));
 
-    const nameDiv = document.createElement('div');
-    nameDiv.className = 'device-name';
-
     const browserIcon = document.createElement('div');
     browserIcon.className = 'browser-icon';
+    browserIcon.setAttribute('aria-hidden', 'true');
     browserIcon.style.background = this.getBrowserColor(group.browser);
     browserIcon.textContent = (group.browser || '?').charAt(0).toUpperCase();
-    nameDiv.appendChild(browserIcon);
+    headerDiv.appendChild(browserIcon);
 
-    nameDiv.appendChild(document.createTextNode(group.label));
+    const nameDiv = document.createElement('div');
+    nameDiv.className = 'device-name';
+    const labelDiv = document.createElement('div');
+    labelDiv.className = 'device-label';
+    labelDiv.textContent = group.label;
+    nameDiv.appendChild(labelDiv);
+    const subDiv = document.createElement('div');
+    subDiv.className = 'device-sub';
+    subDiv.textContent = group.isLocal
+      ? 'This browser'
+      : (group.browser
+        ? group.browser.charAt(0).toUpperCase() + group.browser.slice(1)
+        : 'Paired device');
+    nameDiv.appendChild(subDiv);
 
     const chevron = document.createElement('span');
     chevron.className = 'device-chevron';
     chevron.setAttribute('aria-hidden', 'true');
     chevron.textContent = '▸';
-    nameDiv.appendChild(chevron);
 
     const tabCount = document.createElement('span');
     tabCount.className = 'tab-count';
@@ -693,6 +703,7 @@ class PopupController {
 
     headerDiv.appendChild(nameDiv);
     headerDiv.appendChild(tabCount);
+    headerDiv.appendChild(chevron);
 
     const tabsList = document.createElement('div');
     tabsList.className = 'tabs-list';

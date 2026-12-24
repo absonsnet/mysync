@@ -523,6 +523,9 @@ class OptionsController {
     if (tabId === 'sync') {
       this.updateSyncStatusPanel();
     }
+    if (tabId === 'devices') {
+      void this.updateDeviceList();
+    }
     if (tabId === 'bookmarks') {
       void this.refreshBookmarkConflictUI();
       void this.refreshBookmarkStatusLine();

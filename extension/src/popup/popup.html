@@ -42,27 +42,14 @@
         <div class="action-buttons">
           <button class="sync-btn" id="manualSyncBtn" type="button" title="Sync now">
             <span class="sync-icon">⟳</span>
-            <span>Sync Now</span>
+            <span>Sync now</span>
           </button>
           <button class="settings-btn" id="settingsBtn" type="button" title="Settings" aria-label="Settings">
             <span class="settings-icon">⚙</span>
           </button>
         </div>
         
-        <div class="sync-info" id="syncInfo">
-          <div class="info-item">
-            <span class="label">Last sync:</span>
-            <span class="value" id="lastSyncTime">Never</span>
-          </div>
-          <div class="info-item">
-            <span class="label">Local tabs:</span>
-            <span class="value" id="localTabCount">0</span>
-          </div>
-          <div class="info-item">
-            <span class="label">Queued events:</span>
-            <span class="value" id="queuedEvents">0</span>
-          </div>
-        </div>
+        <p class="last-sync-line">Last synced <span id="lastSyncTime">Never</span></p>
       </div>
 
       <!-- Send this tab to another paired device -->
@@ -145,6 +132,7 @@
   </div>
 
   <div class="footer">
+    <div class="footer-stats"><span>This device · <span id="localTabCount">0</span> tabs</span><span><span id="queuedEvents">0</span> queued</span></div>
     <div class="footer-links">
       <a href="#" id="homeLink" class="footer-link active">Home</a>
       <a href="#" id="historyLink" class="footer-link">History</a>

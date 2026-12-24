@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>MySync · Settings</title>
   <link rel="icon" type="image/png" href="../../icons/icon-32.png" />
-  <link rel="stylesheet" href="options.css?v=2">
+  <link rel="stylesheet" href="options.css?v=3">
 </head>
 <body>
   <div class="container">
@@ -30,17 +30,20 @@
         <p class="auth-banner-hint">Your tabs and bookmarks in this browser are safe.
           Re-pairing below creates a fresh device entry; nothing local is deleted.
           Use a magic link, a pairing code from another paired browser, or an invite token.</p>
-        <button class="secondary-btn" id="authBannerBtn" type="button">Go to Setup to re-pair</button>
+        <button class="secondary-btn" id="authBannerBtn" type="button">Go to Connection to re-pair</button>
       </div>
       <aside class="sidebar" aria-label="Settings navigation">
         <button type="button" class="sidebar-collapse-btn" id="sidebarCollapse"
           aria-expanded="true" title="Minimise sidebar">⟨</button>
         <nav class="tabs" aria-label="Settings sections">
           <button type="button" class="tab-button active" data-tab="setup">
-            <span class="tab-button__emoji" aria-hidden="true">⚙️</span><span class="tab-button__full">Setup</span>
+            <span class="tab-button__emoji" aria-hidden="true">🔗</span><span class="tab-button__full">Connection</span>
           </button>
           <button type="button" class="tab-button" data-tab="sync">
-            <span class="tab-button__emoji" aria-hidden="true">🔄</span><span class="tab-button__full">Sync</span>
+            <span class="tab-button__emoji" aria-hidden="true">⟳</span><span class="tab-button__full">Sync</span>
+          </button>
+          <button type="button" class="tab-button" data-tab="devices">
+            <span class="tab-button__emoji" aria-hidden="true">💻</span><span class="tab-button__full">Devices</span>
           </button>
           <button type="button" class="tab-button" data-tab="bookmarks">
             <span class="tab-button__emoji" aria-hidden="true">🔖</span><span class="tab-button__full">Bookmarks</span>
@@ -51,8 +54,14 @@
           <button type="button" class="tab-button" data-tab="history">
             <span class="tab-button__emoji" aria-hidden="true">🕐</span><span class="tab-button__full">History</span>
           </button>
+          <button type="button" class="tab-button" data-tab="appearance">
+            <span class="tab-button__emoji" aria-hidden="true">🎨</span><span class="tab-button__full">Appearance</span>
+          </button>
           <button type="button" class="tab-button" data-tab="advanced">
             <span class="tab-button__emoji" aria-hidden="true">🛠️</span><span class="tab-button__full">Advanced</span>
+          </button>
+          <button type="button" class="tab-button" data-tab="about">
+            <span class="tab-button__emoji" aria-hidden="true">ℹ️</span><span class="tab-button__full">About</span>
           </button>
         </nav>
       </aside>
@@ -677,56 +686,6 @@
         </div>
 
         <div class="section">
-          <h2>Devices</h2>
-          <p class="section-lede">Every browser currently paired to this user account. Revoke any device to invalidate its token and force it back to the setup screen in real time.</p>
-
-          <div class="form-actions">
-            <button id="refreshDevicesBtn" class="secondary-btn">Refresh devices</button>
-          </div>
-
-          <p class="cache-notice" id="devicesCacheNotice" style="display: none;" role="status"></p>
-
-          <div class="device-list" id="deviceList">
-            <div class="loading-message" id="devicesLoading">Loading devices…</div>
-            <div class="empty-message" id="devicesEmpty" style="display: none;">
-              No devices found.
-            </div>
-          </div>
-        </div>
-
-        <div class="section">
-          <h2>Appearance</h2>
-
-          <div class="form-group">
-            <label for="theme">Theme</label>
-            <select id="theme">
-              <option value="auto">Follow system</option>
-              <option value="light">Light</option>
-              <option value="dark">Dark</option>
-            </select>
-          </div>
-
-          <div class="form-group">
-            <div class="checkbox-group">
-              <input type="checkbox" id="showFavicons" checked>
-              <label for="showFavicons">Show favicons in tab lists</label>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <div class="checkbox-group">
-              <input type="checkbox" id="compactView">
-              <label for="compactView">Compact popup layout</label>
-            </div>
-          </div>
-
-          <div class="form-group">
-            <label for="maxTabsPerDevice">Max tabs to show per device</label>
-            <input type="number" id="maxTabsPerDevice" min="10" max="100" value="50">
-          </div>
-        </div>
-
-        <div class="section">
           <h2>Data</h2>
 
           <div class="form-actions advanced-data-actions" role="group" aria-label="Local extension data">
@@ -781,6 +740,71 @@
           </details>
         </div>
 
+      </div>
+
+      <div class="tab-content" id="devices">
+        <div class="section">
+          <h2>Devices</h2>
+          <p class="section-lede">Every browser currently paired to this user account. Revoke any device to invalidate its token and force it back to the setup screen in real time.</p>
+
+          <div class="form-actions">
+            <button id="refreshDevicesBtn" class="secondary-btn">Refresh devices</button>
+          </div>
+
+          <p class="cache-notice" id="devicesCacheNotice" style="display: none;" role="status"></p>
+
+          <div class="device-list" id="deviceList">
+            <div class="loading-message" id="devicesLoading">Loading devices…</div>
+            <div class="empty-message" id="devicesEmpty" style="display: none;">
+              No devices found.
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+      <div class="tab-content" id="appearance">
+        <div class="section">
+          <h2>Appearance</h2>
+
+          <div class="form-group">
+            <label for="theme">Theme</label>
+            <select id="theme">
+              <option value="auto">Follow system</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <div class="checkbox-group">
+              <input type="checkbox" id="showFavicons" checked>
+              <label for="showFavicons">Show favicons in tab lists</label>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <div class="checkbox-group">
+              <input type="checkbox" id="compactView">
+              <label for="compactView">Compact popup layout</label>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="maxTabsPerDevice">Max tabs to show per device</label>
+            <input type="number" id="maxTabsPerDevice" min="10" max="100" value="50">
+          </div>
+        </div>
+
+      </div>
+
+      <div class="tab-content" id="about">
+        <div class="section">
+          <h2>About MySync</h2>
+          <p class="section-lede">Cross-browser sync for your tabs, bookmarks and history — through a server you control.</p>
+          <p class="help-text">MySync pairs each browser as a device on your account. Tabs, bookmarks and history sync between your paired devices only; sent links go to the device you choose. Duplicate-bookmark cleanup and device management live on your server account page (Sync section).</p>
+          <p class="help-text">Free and open source (AGPL-3.0). No ads, no tracking, no data sale.</p>
+        </div>
       </div>
       </div>
     </main>
