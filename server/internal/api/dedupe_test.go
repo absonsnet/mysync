@@ -1,6 +1,9 @@
 package api
 
 import (
+	"net/http"
+	"net/url"
+	"strings"
 	"testing"
 
 	"mysync-server/internal/models"
@@ -81,7 +84,7 @@ func TestPlanDedupeTierBOnly(t *testing.T) {
 	}
 	plan := planDedupe(nodes)
 	if len(plan.RemovedNodes) != 0 {
-		t.Fatalf("Tier B must never be removed, removed %+v", plan.RemovedNodes)
+		t.Fatalf("Tier B must never be removed by the exact plan, removed %+v", plan.RemovedNodes)
 	}
 	if len(plan.TierB) != 1 || len(plan.TierB[0].Nodes) != 3 {
 		t.Fatalf("TierB = %+v, want one group of 3", plan.TierB)
@@ -246,4 +249,195 @@ func itoa(i int) string {
 		i /= 10
 	}
 	return s
+}
+
+// crossTree is a tree with two Tier B groups and folder shapes that
+// exercise empty-folder cleanup:
+//
+//	root
+//	├─ News            (b-news: Example)
+//	├─ Reading         (b-reading: Example, other: Other)
+//	├─ Archive/2024    (b-archive: Example)   -> both folders empty out
+//	├─ Empty           (pre-existing empty, must survive)
+//	└─ Docs            (d1: Doc)  +  root2/Guides (d2: Doc)
+func crossTree() []models.BookmarkNode {
+	return []models.BookmarkNode{
+		folder("root", "", "Bookmarks bar", 0),
+		folder("root2", "", "Other bookmarks", 1),
+		folder("f-news", "root", "News", 0),
+		folder("f-reading", "root", "Reading", 1),
+		folder("f-archive", "root", "Archive", 2),
+		folder("f-2024", "f-archive", "2024", 0),
+		folder("f-empty", "root", "Empty", 3),
+		folder("f-docs", "root", "Docs", 4),
+		folder("f-guides", "root2", "Guides", 0),
+		bookmark("b-news", "f-news", "Example", "https://example.com/", 0),
+		bookmark("b-reading", "f-reading", "Example (reading)", "https://example.com", 0),
+		bookmark("other", "f-reading", "Other", "https://other.example/", 1),
+		bookmark("b-archive", "f-2024", "Example", "https://EXAMPLE.com:443/", 0),
+		bookmark("d1", "f-docs", "Doc", "https://doc.example/", 0),
+		bookmark("d2", "f-guides", "Doc copy", "https://doc.example", 0),
+		bookmark("u1", "f-news", "U1", "https://u1.example/", 1),
+	}
+}
+
+func TestTierBFolderPathsAndOrder(t *testing.T) {
+	plan := planDedupe(crossTree())
+	if len(plan.TierB) != 2 {
+		t.Fatalf("TierB groups = %d, want 2: %+v", len(plan.TierB), plan.TierB)
+	}
+	// Groups sorted by normalised URL: doc.example before example.com.
+	example := plan.TierB[1]
+	if example.URL != "https://example.com" || len(example.Nodes) != 3 {
+		t.Fatalf("example group = %+v", example)
+	}
+	// Copies sorted by folder path: Archive/2024, News, Reading.
+	wantIDs := []string{"b-archive", "b-news", "b-reading"}
+	wantPaths := []string{
+		"Bookmarks bar / Archive / 2024",
+		"Bookmarks bar / News",
+		"Bookmarks bar / Reading",
+	}
+	for i := range wantIDs {
+		if example.Nodes[i].ID != wantIDs[i] || example.Nodes[i].FolderPath != wantPaths[i] {
+			t.Errorf("copy %d = %q in %q, want %q in %q",
+				i, example.Nodes[i].ID, example.Nodes[i].FolderPath, wantIDs[i], wantPaths[i])
+		}
+	}
+}
+
+func TestPlanCrossFolderRemovalAndEmptyFolderCleanup(t *testing.T) {
+	nodes := crossTree()
+	plan := planDedupe(nodes)
+	// Group 0 = doc.example (keep d1), group 1 = example.com (keep b-news).
+	cross := planCrossFolderRemoval(nodes, plan, map[int]string{0: "d1", 1: "b-news"})
+	for _, id := range []string{"d2", "f-guides", "b-reading", "b-archive", "f-2024", "f-archive"} {
+		if !cross.RemovedIDs[id] {
+			t.Errorf("%s should be removed", id)
+		}
+	}
+	for _, id := range []string{"root", "root2", "f-news", "b-news", "f-reading", "other",
+		"f-empty", "f-docs", "d1", "u1"} {
+		if cross.RemovedIDs[id] {
+			t.Errorf("%s must survive (root, kept copy, non-empty or pre-existing empty folder)", id)
+		}
+	}
+	if cross.Bookmarks != 3 || cross.EmptyFolders != 3 {
+		t.Errorf("bookmarks=%d emptyFolders=%d, want 3/3", cross.Bookmarks, cross.EmptyFolders)
+	}
+	if len(cross.RemovedNodes) != 6 || len(cross.RemovedIDs) != 6 {
+		t.Errorf("removed %d nodes / %d ids, want 6/6", len(cross.RemovedNodes), len(cross.RemovedIDs))
+	}
+	if cross.NeedsExtraConfirm {
+		t.Error("removing 6 of 16 must not need extra confirm")
+	}
+}
+
+func TestPlanCrossFolderKeepAllForgedAndStaleIgnored(t *testing.T) {
+	nodes := crossTree()
+	plan := planDedupe(nodes)
+
+	// Keep-all in every group removes nothing.
+	cross := planCrossFolderRemoval(nodes, plan,
+		map[int]string{0: keepAllSelection, 1: keepAllSelection})
+	if len(cross.RemovedNodes) != 0 {
+		t.Errorf("keep-all removed %+v", cross.RemovedNodes)
+	}
+
+	// No selections at all (e.g. groups beyond the preview cap) removes nothing.
+	if cross := planCrossFolderRemoval(nodes, plan, nil); len(cross.RemovedNodes) != 0 {
+		t.Errorf("no selections removed %+v", cross.RemovedNodes)
+	}
+
+	// Forged keep id, a keep id from the other group, a non-Tier-B node
+	// id, and an out-of-range group index are all ignored; the one valid
+	// group still applies.
+	cross = planCrossFolderRemoval(nodes, plan, map[int]string{
+		0: "does-not-exist",
+		1: "b-news",
+		7: "d1",
+	})
+	if cross.RemovedIDs["d1"] || cross.RemovedIDs["d2"] {
+		t.Error("forged keep id must not remove the doc group")
+	}
+	if !cross.RemovedIDs["b-reading"] || !cross.RemovedIDs["b-archive"] || cross.RemovedIDs["b-news"] {
+		t.Errorf("valid group not applied alongside forged one: %v", cross.RemovedIDs)
+	}
+	cross = planCrossFolderRemoval(nodes, plan, map[int]string{0: "b-news", 1: "other"})
+	if len(cross.RemovedNodes) != 0 {
+		t.Errorf("cross-group / non-Tier-B keep ids removed %+v", cross.RemovedNodes)
+	}
+}
+
+func TestPlanCrossFolderBulkKeepFirst(t *testing.T) {
+	nodes := crossTree()
+	plan := planDedupe(nodes)
+	selections := defaultCrossSelections(plan, dedupeListCap)
+	// First copy per group by folder path: d1 (Bookmarks bar / Docs
+	// before Other bookmarks / Guides), b-archive (Archive/2024 first).
+	if selections[0] != "d1" || selections[1] != "b-archive" {
+		t.Fatalf("default selections = %v, want keep d1 + b-archive", selections)
+	}
+	cross := planCrossFolderRemoval(nodes, plan, selections)
+	for _, id := range []string{"d2", "f-guides", "b-news", "b-reading"} {
+		if !cross.RemovedIDs[id] {
+			t.Errorf("bulk keep-first should remove %s", id)
+		}
+	}
+	// f-news still holds u1 and f-reading still holds other, so neither
+	// folder is cleaned up; the kept archive folders stay.
+	for _, id := range []string{"d1", "b-archive", "f-archive", "f-2024", "f-news", "f-reading", "root", "root2"} {
+		if cross.RemovedIDs[id] {
+			t.Errorf("bulk keep-first must keep %s", id)
+		}
+	}
+}
+
+func TestPlanCrossFolderNeedsExtraConfirmOverHalf(t *testing.T) {
+	// 3 folders each holding the same 10 URLs: keeping one folder's
+	// copies removes 20 bookmarks + 2 emptied folders of 34 nodes.
+	nodes := []models.BookmarkNode{folder("root", "", "Bookmarks bar", 0)}
+	for f := 0; f < 3; f++ {
+		fid := "f" + itoa(f)
+		nodes = append(nodes, folder(fid, "root", "Folder "+itoa(f), f))
+		for i := 0; i < 10; i++ {
+			nodes = append(nodes, bookmark(
+				fid+"-b"+itoa(i), fid, "Site "+itoa(i),
+				"https://site"+itoa(i)+".example/", i))
+		}
+	}
+	plan := planDedupe(nodes)
+	if len(plan.TierB) != 10 {
+		t.Fatalf("TierB groups = %d, want 10", len(plan.TierB))
+	}
+	cross := planCrossFolderRemoval(nodes, plan, defaultCrossSelections(plan, dedupeListCap))
+	if len(cross.RemovedNodes) != 22 {
+		t.Errorf("removed %d, want 22 (20 copies + 2 emptied folders)", len(cross.RemovedNodes))
+	}
+	if !cross.NeedsExtraConfirm {
+		t.Error("removing 22 of 34 must need extra confirm")
+	}
+}
+
+func TestParseAndLimitCrossSelections(t *testing.T) {
+	form := url.Values{
+		"keep_0":    {"keep:b1"},
+		"keep_1":    {"all"},
+		"keep_2":    {"b2"},                 // missing keep: prefix
+		"keep_3":    {"keep:b3", "keep:b4"}, // duplicated field
+		"keep_x":    {"keep:b5"},            // unparseable index
+		"keep_-1":   {"keep:b6"},            // negative index
+		"keep_150":  {"keep:b7"},            // beyond the preview cap
+		"unrelated": {"keep:b8"},
+	}
+	req, err := http.NewRequest("POST", "/account/dedupe/cross-folder/apply",
+		strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	selections := limitCrossSelections(parseCrossSelections(req), dedupeListCap)
+	if len(selections) != 2 || selections[0] != "b1" || selections[1] != keepAllSelection {
+		t.Errorf("selections = %v, want only keep_0=b1 and keep_1=all", selections)
+	}
 }

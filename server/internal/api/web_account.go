@@ -165,12 +165,15 @@ func errorBody(message string) string {
 // nothing, so the parameter can never inject page content.
 func noticeHTML(msg string) string {
 	texts := map[string]string{
-		"dedupe-done":    "Duplicates removed. Your browsers will drop their copies on the next sync, and a backup of what was removed is listed below.",
-		"dedupe-none":    "No exact duplicates to remove.",
-		"changed":        "Your bookmarks changed since that preview, so nothing was removed. Review the updated list below.",
-		"confirm-needed": "Nothing was removed: removing more than half the tree needs the checkbox and typed confirmation at the bottom.",
-		"device-revoked": "Device revoked. It can no longer sync and would need to pair again.",
-		"signed-out":     "You have been signed out.",
+		"dedupe-done":          "Duplicates removed. Your browsers will drop their copies on the next sync, and a backup of what was removed is listed below.",
+		"dedupe-none":          "No exact duplicates to remove.",
+		"cross-dedupe-done":    "Copies you did not keep were removed. Your browsers will drop their copies on the next sync, and a backup of what was removed is listed below.",
+		"cross-dedupe-none":    "Nothing was removed: every group was set to keep all copies, or no choice matched the current bookmarks.",
+		"changed":              "Your bookmarks changed since that preview, so nothing was removed. Review the updated list below.",
+		"confirm-needed":       "Nothing was removed: removing more than half the tree needs the checkbox and typed confirmation in the exact-duplicates section.",
+		"cross-confirm-needed": "Nothing was removed: removing more than half the tree needs the checkbox and typed confirmation at the end of the same-URL section. Your choices are still selected below.",
+		"device-revoked":       "Device revoked. It can no longer sync and would need to pair again.",
+		"signed-out":           "You have been signed out.",
 	}
 	text, ok := texts[msg]
 	if !ok {
@@ -439,14 +442,16 @@ func (r *Router) accountPage(w http.ResponseWriter, req *http.Request) {
 			plan.TotalNodes-len(plan.RemovedNodes))
 	case len(plan.RemovedNodes) > 0:
 		fmt.Fprintf(&b, `<p class="note"><strong>%d exact duplicates</strong> can be removed `+
-			`safely, and %d URLs are kept for your review (same URL in different `+
-			`folders or under different titles).</p>`+
+			`safely, and %d URLs appear in different folders or under different `+
+			`titles, where you choose which copy to keep.</p>`+
 			`<div class="actions"><a class="btn" href="/account/dedupe">Review duplicates</a></div>`,
 			len(plan.RemovedNodes), len(plan.TierB))
-	default:
+	case len(plan.TierB) > 0:
 		fmt.Fprintf(&b, `<p class="note">No exact duplicates. %d URLs appear more than once `+
-			`in different folders or under different titles — those are kept. `+
-			`<a href="/account/dedupe">See the list</a>.</p>`, len(plan.TierB))
+			`in different folders or under different titles — `+
+			`<a href="/account/dedupe">choose which copies to keep</a>.</p>`, len(plan.TierB))
+	default:
+		b.WriteString(`<p class="note">No duplicates found.</p>`)
 	}
 
 	if len(runs) > 0 {

@@ -231,6 +231,7 @@ func (r *Router) setupRoutes() {
 	r.HandleFunc("/account/devices/{id}/revoke", r.accountRevokeDevice).Methods("POST")
 	r.HandleFunc("/account/dedupe", r.dedupePreviewPage).Methods("GET")
 	r.HandleFunc("/account/dedupe/apply", r.dedupeApply).Methods("POST")
+	r.HandleFunc("/account/dedupe/cross-folder/apply", r.crossFolderDedupeApply).Methods("POST")
 	r.HandleFunc("/account/dedupe/runs/{id}/download", r.dedupeRunDownload).Methods("GET")
 
 	// Account (authenticated)
