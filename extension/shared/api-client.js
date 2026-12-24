@@ -116,6 +116,34 @@
     return await this.authenticatedRequest('DELETE', `/devices/${deviceId}`);
   }
 
+  // Send link to device. The device list for the chooser is
+  // getDevices() above; these queue, fetch, and ack the links.
+  async sendSharedLink(targetDeviceId, url, title = '') {
+    const payload = policy.buildSendSharedLinkPayload
+      ? policy.buildSendSharedLinkPayload(targetDeviceId, url, title)
+      : null;
+    if (!payload) {
+      throw new Error('Only http/https links can be sent to a device');
+    }
+    return await this.authenticatedRequest('POST', '/shared-links', payload);
+  }
+
+  /** Links queued for this device, oldest first: {links: [...]}. */
+  async getPendingSharedLinks() {
+    const raw = await this.authenticatedRequest('GET', '/shared-links/pending');
+    const links = raw && Array.isArray(raw.links) ? raw.links : [];
+    return { links };
+  }
+
+  /** Delete a handled link server-side so it is never redelivered. */
+  async ackSharedLink(linkId) {
+    return await this.authenticatedRequest(
+      'POST',
+      `/shared-links/${encodeURIComponent(String(linkId || ''))}/ack`,
+      {}
+    );
+  }
+
   /**
    * Rotate this device's token, or heal it when expired-but-not-revoked
    * (the server accepts that token on this endpoint only). Returns

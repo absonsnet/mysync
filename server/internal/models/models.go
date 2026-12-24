@@ -347,3 +347,33 @@ type EventsResponse struct {
 	FailedCount      int           `json:"failed_count"`
 	FailedEvents     []FailedEvent `json:"failed_events"`
 }
+
+// SharedLink is one link queued by a device for another device of the
+// same account ("Send to device"). It lives on the server until the
+// target device acks it or it expires (~7 days). SenderDeviceName is
+// captured from the sender's device row at send time so the receiver
+// can show "Link from <device>" even if the sender is later renamed.
+type SharedLink struct {
+	ID               string    `json:"id"`
+	SenderDeviceID   string    `json:"sender_device_id"`
+	SenderDeviceName string    `json:"sender_device_name"`
+	TargetDeviceID   string    `json:"target_device_id"`
+	URL              string    `json:"url"`
+	Title            string    `json:"title"`
+	CreatedAt        time.Time `json:"created_at"`
+	ExpiresAt        time.Time `json:"expires_at"`
+}
+
+// SharedLinkCreateRequest is the POST /shared-links body. The sender
+// is the authenticated device and is never taken from the payload.
+type SharedLinkCreateRequest struct {
+	TargetDeviceID string `json:"target_device_id"`
+	URL            string `json:"url"`
+	Title          string `json:"title,omitempty"`
+}
+
+// SharedLinksResponse is the GET /shared-links/pending body: links
+// queued for the calling device. Always present (possibly empty).
+type SharedLinksResponse struct {
+	Links []SharedLink `json:"links"`
+}

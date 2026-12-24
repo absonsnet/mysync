@@ -45,6 +45,14 @@ class BackgroundService {
     this._authFailureInFlight = null;
     /** Fingerprint + time of the last notice-driven heal attempt. */
     this._lastHealNotice = null;
+    /** Signature of the context menu as last built (ids + titles). */
+    this._sharedLinkMenuSignature = null;
+    /** Coalesces concurrent pending-shared-link fetches. */
+    this._sharedLinkFetchInFlight = null;
+    /** Serializes received-link handling so realtime + fetch cannot race. */
+    this._sharedLinkChain = Promise.resolve();
+    /** Serializes context-menu rebuilds (removeAll + create must not interleave). */
+    this._sharedLinkMenuChain = Promise.resolve();
   }
 
   async initialize() {
@@ -66,6 +74,13 @@ class BackgroundService {
       await this.updateHeartbeatSchedule();
       await this.startFastSyncLoop();
       this.startRealtimeListener();
+      // Send-to-device: build the context menu from the paired device
+      // list and deliver anything queued while this browser was closed.
+      // Neither blocks init; both no-op when unpaired.
+      void this.refreshSharedLinkMenu({ force: true }).catch((e) =>
+        logger.warn('Shared-link menu refresh failed:', e));
+      void this.fetchPendingSharedLinks('init').catch((e) =>
+        logger.warn('Pending shared links fetch failed:', e));
 
       try {
         await this.syncManager.runHeartbeat();
@@ -225,6 +240,44 @@ class BackgroundService {
 
     // Alarm events (for periodic sync)
     this.ext.alarms.onAlarm.addListener((alarm) => this.handleAlarm(alarm));
+
+    // Send-to-device: context menu clicks and received-link
+    // notification clicks. Guarded: older browsers / missing
+    // permissions must not break the rest of the background.
+    const menus = this.menusApi();
+    if (menus && menus.onClicked) {
+      menus.onClicked.addListener((info, tab) => {
+        void this.handleSharedLinkMenuClick(info, tab).catch((e) =>
+          logger.warn('Shared-link menu click failed:', e));
+      });
+    }
+    if (this.ext.notifications && this.ext.notifications.onClicked) {
+      this.ext.notifications.onClicked.addListener((notificationId) => {
+        void this.handleSharedLinkNotificationClick(notificationId).catch((e) =>
+          logger.warn('Shared-link notification click failed:', e));
+      });
+    }
+    if (this.ext.notifications && this.ext.notifications.onClosed) {
+      this.ext.notifications.onClosed.addListener((notificationId) => {
+        void this.forgetSharedLinkNotification(notificationId).catch(() => {});
+      });
+    }
+    // The options page refreshes cachedDevicesList when it loads,
+    // renames, or revokes devices; rebuild the menu from that cache so
+    // the submenu follows the device list without another fetch.
+    if (this.ext.storage && this.ext.storage.onChanged) {
+      this.ext.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local' || !changes.cachedDevicesList) {
+          return;
+        }
+        const devices = changes.cachedDevicesList.newValue &&
+          changes.cachedDevicesList.newValue.devices;
+        if (Array.isArray(devices)) {
+          void this.applySharedLinkMenu(devices).catch((e) =>
+            logger.warn('Shared-link menu rebuild from cache failed:', e));
+        }
+      });
+    }
 
     // Message handling (return true: async sendResponse)
     this.ext.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -472,6 +525,10 @@ class BackgroundService {
       await this.syncManager.performSync();
       await this.startFastSyncLoop();
       this.startRealtimeListener();
+      void this.refreshSharedLinkMenu().catch((e) =>
+        logger.warn('Shared-link menu refresh failed:', e));
+      void this.fetchPendingSharedLinks('periodicSync').catch((e) =>
+        logger.warn('Pending shared links fetch failed:', e));
       return;
     }
     if (alarm.name === 'bookmarkSync') {
@@ -499,6 +556,11 @@ class BackgroundService {
       if (cfg.syncEnabled !== false && cfg.deviceToken && await this.isSyncDue(cfg)) {
         await this.syncManager.performSync({ full: true });
       }
+      // A queued link should arrive promptly even when realtime is down
+      // and the sync interval is long; the heartbeat already wakes us
+      // every minute, and the pending fetch is one small request.
+      void this.fetchPendingSharedLinks('heartbeat').catch((e) =>
+        logger.warn('Pending shared links fetch failed:', e));
       await this.updateIconBadge();
     }
   }
@@ -699,6 +761,18 @@ class BackgroundService {
           break;
         }
 
+        case 'REFRESH_SHARED_LINK_MENU': {
+          await this.refreshSharedLinkMenu();
+          sendResponse({ success: true });
+          break;
+        }
+
+        case 'FETCH_SHARED_LINKS': {
+          await this.fetchPendingSharedLinks('message');
+          sendResponse({ success: true });
+          break;
+        }
+
         case 'REALTIME_NOTIFY': {
           await this.dispatchRealtimePayload(message.payload);
           sendResponse({ success: true });
@@ -822,7 +896,15 @@ class BackgroundService {
       await this.bookmarkManager.setupAlarm();
     }
 
+    // Pairing changed (or settings saved): the send-to-device menu
+    // follows the new device list, and links queued for a freshly
+    // paired device are delivered. refreshSharedLinkMenu no-ops to a
+    // disabled item when unpaired.
+    void this.refreshSharedLinkMenu({ force: true }).catch((e) =>
+      logger.warn('Shared-link menu refresh failed:', e));
     if (next.serverUrl && next.deviceToken) {
+      void this.fetchPendingSharedLinks('config').catch((e) =>
+        logger.warn('Pending shared links fetch failed:', e));
       await this.syncManager.performSync({ full: true });
       this.queueBookmarkSync('config');
       // Import existing browser history after first pairing (non-blocking)
@@ -911,6 +993,9 @@ class BackgroundService {
         await this.bookmarkManager.setupAlarm();
       }
     }
+    // Revoke/disconnect/purge: no stale device names in the menu.
+    void this.refreshSharedLinkMenu({ force: true }).catch((e) =>
+      logger.warn('Shared-link menu refresh failed:', e));
     await this.updateIconBadge();
   }
 
@@ -977,6 +1062,355 @@ class BackgroundService {
     }
   }
 
+  // ------------------------------------------------------------------
+  // Send link to device. Sender: "Send to device" context-menu submenu
+  // (link + page contexts) and the popup chooser. Receiver: realtime
+  // shared_link events plus pending fetches on startup/periodic sync;
+  // notification-click by default, auto-open only when the user turned
+  // sharedLinkAutoOpen on. Every handled link is remembered locally
+  // (dedupe) and acked server-side (deleted), so it is delivered once.
+  // ------------------------------------------------------------------
+
+  menusApi() {
+    // Chrome: contextMenus. Firefox accepts the contextMenus permission
+    // and namespace as an alias of menus; prefer it, fall back to menus.
+    return this.ext.contextMenus || this.ext.menus || null;
+  }
+
+  async ownDeviceId(config) {
+    const cfg = config || (await this.storage.getConfig());
+    if (cfg.deviceId) {
+      return cfg.deviceId;
+    }
+    const info = await this.storage.getDeviceInfo();
+    return (info && info.id) || '';
+  }
+
+  /**
+   * Rebuild the context menu from a device list. The signature check
+   * keeps cache-change/heartbeat refreshes from churning the menu when
+   * nothing changed; force rebuilds anyway (startup, pairing change —
+   * menus do not survive a browser restart).
+   */
+  applySharedLinkMenu(devices, options = {}) {
+    const run = this._sharedLinkMenuChain.then(() =>
+      this._applySharedLinkMenu(devices, options));
+    this._sharedLinkMenuChain = run.catch(() => {});
+    return run;
+  }
+
+  async _applySharedLinkMenu(devices, options = {}) {
+    const menus = this.menusApi();
+    if (!menus || typeof menus.create !== 'function') {
+      return;
+    }
+    const config = await this.storage.getConfig();
+    const paired = !!(config.serverUrl && config.deviceToken);
+    const items = paired
+      ? MySyncPolicy.sharedLinkMenuItems(devices, await this.ownDeviceId(config))
+      : [];
+    const emptyTitle = paired
+      ? 'No other paired devices'
+      : 'Pair this browser first';
+    const signature = JSON.stringify({
+      paired,
+      items: items.map((i) => [i.id, i.title]),
+      emptyTitle: items.length ? '' : emptyTitle
+    });
+    if (!options.force && signature === this._sharedLinkMenuSignature) {
+      return;
+    }
+
+    if (typeof menus.removeAll === 'function') {
+      await menus.removeAll();
+    }
+    const contexts = ['link', 'page'];
+    await menus.create({
+      id: 'mysync-send-link',
+      title: 'Send to device',
+      contexts
+    });
+    if (items.length === 0) {
+      await menus.create({
+        id: 'mysync-send-link-empty',
+        parentId: 'mysync-send-link',
+        title: emptyTitle,
+        contexts,
+        enabled: false
+      });
+      this._sharedLinkMenuSignature = signature;
+      return;
+    }
+    for (const item of items) {
+      await menus.create({
+        id: item.id,
+        parentId: 'mysync-send-link',
+        title: item.title,
+        contexts
+      });
+    }
+    // Only now: a failed rebuild must be retried by the next refresh,
+    // not remembered as done.
+    this._sharedLinkMenuSignature = signature;
+  }
+
+  /**
+   * Fetch the paired device list (GET /devices) and rebuild the menu.
+   * Offline/unpaired is graceful: unpaired shows the disabled item,
+   * a failed fetch falls back to the cached list, and with no cache
+   * the existing menu is left alone rather than wiped.
+   */
+  async refreshSharedLinkMenu(options = {}) {
+    const menus = this.menusApi();
+    if (!menus) {
+      return;
+    }
+    const config = await this.storage.getConfig();
+    if (!config.serverUrl || !config.deviceToken) {
+      await this.applySharedLinkMenu([], options);
+      return;
+    }
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
+    try {
+      const response = await this.apiClient.getDevices();
+      const devices = response && Array.isArray(response.devices)
+        ? response.devices
+        : [];
+      await this.storage.setCachedDevicesList(devices);
+      await this.applySharedLinkMenu(devices, options);
+    } catch (e) {
+      logger.warn('Could not refresh device list for send menu:', e);
+      const cached = await this.storage.getCachedDevicesList();
+      if (cached && Array.isArray(cached.devices)) {
+        await this.applySharedLinkMenu(cached.devices, options);
+      }
+    }
+  }
+
+  /** Best-effort user notification; never throws into callers. */
+  async showSharedLinkNotification(notificationId, title, message) {
+    if (!this.ext.notifications || typeof this.ext.notifications.create !== 'function') {
+      return false;
+    }
+    try {
+      await this.ext.notifications.create(notificationId, {
+        type: 'basic',
+        iconUrl: this.ext.runtime.getURL('icons/icon-128.png'),
+        title,
+        message
+      });
+      return true;
+    } catch (e) {
+      logger.warn('Could not show notification:', e);
+      return false;
+    }
+  }
+
+  async handleSharedLinkMenuClick(info, tab) {
+    await this.initIfNeeded();
+    const targetDeviceId = MySyncPolicy.sharedLinkTargetFromMenuId(info && info.menuItemId);
+    if (!targetDeviceId) {
+      return;
+    }
+    const link = MySyncPolicy.sharedLinkFromContext(info, tab);
+    if (!link) {
+      await this.showSharedLinkNotification(
+        `mysync-send-link-failed:${Date.now()}`,
+        'MySync',
+        'Only http/https links can be sent to a device.'
+      );
+      return;
+    }
+    await this.sendSharedLinkToDevice(targetDeviceId, link.url, link.title);
+  }
+
+  /**
+   * Queue a link for another paired device. Reports the outcome with a
+   * notification (a context-menu click has no other feedback surface)
+   * and returns {success, error} for message callers.
+   */
+  async sendSharedLinkToDevice(targetDeviceId, url, title) {
+    const config = await this.storage.getConfig();
+    if (!config.serverUrl || !config.deviceToken) {
+      const error = 'Pair this browser first, then send the link again.';
+      await this.showSharedLinkNotification(
+        `mysync-send-link-failed:${Date.now()}`, 'MySync', error);
+      return { success: false, error };
+    }
+    // Name for the confirmation, from the cached list when available.
+    let targetName = 'device';
+    try {
+      const cached = await this.storage.getCachedDevicesList();
+      const target = MySyncPolicy.sharedLinkTargets(
+        cached && cached.devices, await this.ownDeviceId(config)
+      ).find((t) => t.deviceId === targetDeviceId);
+      if (target) {
+        targetName = target.title;
+      }
+    } catch (e) {
+      // Name is decoration; the send below is what matters.
+    }
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
+    try {
+      await this.apiClient.sendSharedLink(targetDeviceId, url, title || '');
+    } catch (e) {
+      logger.warn('Send link to device failed:', e);
+      const error = `Could not send link to ${targetName}: ${(e && e.message) || 'network error'}`;
+      await this.showSharedLinkNotification(
+        `mysync-send-link-failed:${Date.now()}`, 'MySync', error);
+      return { success: false, error };
+    }
+    await this.showSharedLinkNotification(
+      `mysync-send-link-sent:${Date.now()}`,
+      'MySync',
+      `Link sent to ${targetName}.`
+    );
+    return { success: true };
+  }
+
+  /** Fetch links queued for this device and handle each, oldest first. */
+  async fetchPendingSharedLinks(reason) {
+    if (this._sharedLinkFetchInFlight) {
+      return this._sharedLinkFetchInFlight;
+    }
+    const run = (async () => {
+      const config = await this.storage.getConfig();
+      if (!config.serverUrl || !config.deviceToken) {
+        return;
+      }
+      this.apiClient.configure(config.serverUrl, config.deviceToken);
+      let links;
+      try {
+        const response = await this.apiClient.getPendingSharedLinks();
+        links = response.links;
+      } catch (e) {
+        // Offline, or an older server without the endpoint (404):
+        // links stay queued server-side and the next fetch retries.
+        logger.warn(
+          'Pending shared links fetch failed (' + (reason || 'fetch') + '):',
+          (e && e.message) || e);
+        return;
+      }
+      for (const link of links) {
+        await this.handleSharedLinkQueued(link);
+      }
+    })();
+    this._sharedLinkFetchInFlight = run;
+    try {
+      await run;
+    } finally {
+      this._sharedLinkFetchInFlight = null;
+    }
+  }
+
+  /** Serialize received-link handling; realtime and fetch must not race. */
+  handleSharedLinkQueued(rawLink) {
+    const run = this._sharedLinkChain.then(() => this.handleSharedLink(rawLink));
+    // Keep the chain alive after a failure; the caller still sees it.
+    this._sharedLinkChain = run.catch(() => {});
+    return run;
+  }
+
+
+  /** Open or notify for one received link; 'ignore' does nothing. */
+  async performSharedLinkAction(action, link) {
+    if (action === 'open') {
+      await this.ext.tabs.create({ url: link.url });
+      return;
+    }
+    if (action !== 'notify') {
+      return;
+    }
+    const notificationId = `mysync-shared-link:${link.id}`;
+    // Persist the click target first: the service worker may restart
+    // before the user clicks, and the click handler reads it back.
+    const urls = await this.storage.get('sharedLinkNotificationUrls', {});
+    urls[notificationId] = link.url;
+    await this.storage.set('sharedLinkNotificationUrls', urls);
+    const note = MySyncPolicy.sharedLinkNotification(link);
+    const shown = await this.showSharedLinkNotification(
+      notificationId, note.title, note.message);
+    if (!shown) {
+      // Notifications unavailable: open the tab rather than lose a
+      // link someone deliberately sent to this device.
+      logger.warn('Notification unavailable; opening received link instead');
+      await this.forgetSharedLinkNotification(notificationId);
+      await this.ext.tabs.create({ url: link.url });
+    }
+  }
+
+  async handleSharedLink(rawLink) {
+    const link = MySyncPolicy.normalizeSharedLink(rawLink);
+    if (!link) {
+      return;
+    }
+    const config = await this.storage.getConfig();
+    if (!config.serverUrl || !config.deviceToken) {
+      return;
+    }
+    const seen = await this.storage.get('handledSharedLinkIds', []);
+    const action = MySyncPolicy.decideSharedLinkAction(link, {
+      autoOpen: config.sharedLinkAutoOpen === true,
+      seen
+    });
+
+    try {
+      await this.performSharedLinkAction(action, link);
+    } catch (e) {
+      // Not handled: leave the row queued (no seen record, no ack) so
+      // the next fetch retries, and let the rest of the batch proceed.
+      logger.warn('Could not handle received link; will retry:', e);
+      return;
+    }
+    // 'ignore' (duplicate, malformed, non-http): fall through to the
+    // ack so the row is cleared and never redelivered.
+
+
+    // Remember before acking: if the ack fails or the worker dies, the
+    // redelivery is deduped locally and acked then, never re-notified.
+    await this.storage.set(
+      'handledSharedLinkIds',
+      MySyncPolicy.rememberSharedLink(seen, link.id)
+    );
+    this.apiClient.configure(config.serverUrl, config.deviceToken);
+    try {
+      await this.apiClient.ackSharedLink(link.id);
+    } catch (e) {
+      if (e && e.statusCode === 404) {
+        // Already acked (realtime/fetch race): the desired end state.
+        return;
+      }
+      logger.warn('Shared link ack failed; will retry on next fetch:', e);
+    }
+  }
+
+  async handleSharedLinkNotificationClick(notificationId) {
+    const urls = await this.storage.get('sharedLinkNotificationUrls', {});
+    const url = urls && urls[notificationId];
+    if (!url) {
+      return;
+    }
+    await this.forgetSharedLinkNotification(notificationId);
+    if (this.ext.notifications && typeof this.ext.notifications.clear === 'function') {
+      try {
+        await this.ext.notifications.clear(notificationId);
+      } catch (e) {
+        // Already gone; opening the link is what matters.
+      }
+    }
+    if (MySyncPolicy.isSyncableUrl(url)) {
+      await this.ext.tabs.create({ url });
+    }
+  }
+
+  async forgetSharedLinkNotification(notificationId) {
+    const urls = await this.storage.get('sharedLinkNotificationUrls', {});
+    if (urls && Object.prototype.hasOwnProperty.call(urls, notificationId)) {
+      delete urls[notificationId];
+      await this.storage.set('sharedLinkNotificationUrls', urls);
+    }
+  }
+
   /**
    * Route one realtime payload: revocation tears down pairing, bookmark
    * changes pull bookmarks, purge/history-clear refresh everything, tab
@@ -997,6 +1431,24 @@ class BackgroundService {
       type = (evt && evt.type) || '';
     } catch (e) {
       type = '';
+    }
+    if (type === 'shared_link') {
+      // Addressed to this device by the server (targeted realtime);
+      // the stored row + ack are authoritative, this is the fast path.
+      let evt = null;
+      try {
+        evt = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : rawPayload;
+      } catch (e) {
+        evt = null;
+      }
+      if (evt && evt.link) {
+        const config = await this.storage.getConfig();
+        const ownId = config.deviceId || (await this.storage.getDeviceInfo())?.id;
+        if (!evt.target_device_id || !ownId || evt.target_device_id === ownId) {
+          await this.handleSharedLinkQueued(evt.link);
+        }
+      }
+      return;
     }
     if (type === 'bookmark_change') {
       this.queueBookmarkSync('realtime');
@@ -1055,6 +1507,9 @@ class BackgroundService {
     const deviceInfo = await this.storage.getDeviceInfo();
     const localId = deviceInfo?.id;
     if (!localId || evt.device_id !== localId) {
+      // Another device left the account; drop it from the send menu.
+      void this.refreshSharedLinkMenu().catch((e) =>
+        logger.warn('Shared-link menu refresh failed:', e));
       return true;
     }
 

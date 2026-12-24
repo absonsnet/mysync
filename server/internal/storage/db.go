@@ -74,6 +74,7 @@ func Migrate(db *DB) error {
 		createWebSessionsTable,
 		createBookmarkTombstonesTable,
 		createDedupeRunsTable,
+		createSharedLinksTable,
 	}
 
 	for i, migration := range migrations {
@@ -262,6 +263,7 @@ CREATE INDEX IF NOT EXISTS idx_web_sessions_user_id ON web_sessions (user_id);
 CREATE INDEX IF NOT EXISTS idx_web_sessions_hash ON web_sessions (token_hash);
 CREATE INDEX IF NOT EXISTS idx_bookmark_tombstones_user_id ON bookmark_tombstones (user_id);
 CREATE INDEX IF NOT EXISTS idx_dedupe_runs_user_id ON dedupe_runs (user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_shared_links_target ON shared_links (user_id, target_device_id, expires_at);
 
 CREATE INDEX IF NOT EXISTS idx_tab_history_user_url_at ON tab_history (user_id, url, occurred_at);
 
@@ -371,4 +373,27 @@ CREATE TABLE IF NOT EXISTS dedupe_runs (
     tree_version INTEGER NOT NULL DEFAULT 0,
     backup_json TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+);`
+
+// shared_links: links queued by one device for another device of the
+// same account ("Send to device"). Deleted when the target device acks
+// (opened it or showed its notification) or after ~7 days, whichever
+// comes first; expiry is enforced on fetch, no background job needed.
+// sender_device_name is denormalized at send time so the receiver can
+// show "Link from <device>" even if the sender is renamed or revoked
+// afterwards — hence no foreign key on the sender, only on the target
+// (revoking the target drops its undelivered links).
+const createSharedLinksTable = `
+CREATE TABLE IF NOT EXISTS shared_links (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    sender_device_id TEXT NOT NULL,
+    sender_device_name TEXT NOT NULL DEFAULT '',
+    target_device_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    created_at DATETIME NOT NULL,
+    expires_at DATETIME NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+    FOREIGN KEY (target_device_id) REFERENCES devices (id) ON DELETE CASCADE
 );`

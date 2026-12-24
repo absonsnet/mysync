@@ -55,6 +55,12 @@ version; the server migrates its SQLite schema additively on startup.
   Menu round-trips through Chrome via slot tagging.
 - **Device management** — list, rename, and revoke devices from the options
   page; revocation disconnects the device in real time.
+- **Send link to device** — right-click a link/page ("Send to device") or
+  use the popup to queue it for one of your other paired devices. It is
+  stored on your server for that device only until delivered (7-day
+  expiry), arrives in real time when connected, and shows as a
+  notification to click — or opens automatically if you enable that in
+  options (off by default).
 - **Pairing without email** — CLI invite token for the first device, then
   6-digit pairing codes generated from an already-paired device. Email
   magic-link is available when the server has SMTP configured.

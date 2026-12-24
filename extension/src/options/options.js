@@ -116,6 +116,7 @@ class OptionsController {
       enableHistorySync: document.getElementById('enableHistorySync'),
       syncInterval: document.getElementById('syncInterval'),
       enableRealtime: document.getElementById('enableRealtime'),
+      sharedLinkAutoOpen: document.getElementById('sharedLinkAutoOpen'),
       manualSyncBtn: document.getElementById('manualSyncBtn'),
       removeDuplicatesBtn: document.getElementById('removeDuplicatesBtn'),
       openAccountBtn: document.getElementById('openAccountBtn'),
@@ -646,6 +647,7 @@ class OptionsController {
     this.elements.enableHistorySync?.addEventListener('change', () => this.saveSyncSettings());
     this.elements.syncInterval?.addEventListener('change', () => this.saveSyncSettings());
     this.elements.enableRealtime?.addEventListener('change', () => this.saveSyncSettings());
+    this.elements.sharedLinkAutoOpen?.addEventListener('change', () => this.saveSyncSettings());
 
     this.elements.notificationClose?.addEventListener('click', () => {
       if (this.notificationTimeout) {
@@ -742,6 +744,10 @@ class OptionsController {
     }
     if (this.elements.enableRealtime) {
       this.elements.enableRealtime.checked = config.enableRealtime !== false;
+    }
+    if (this.elements.sharedLinkAutoOpen) {
+      // Default off: only an explicit true enables auto-open.
+      this.elements.sharedLinkAutoOpen.checked = config.sharedLinkAutoOpen === true;
     }
     if (this.elements.bookmarkSyncEnabled) {
       this.elements.bookmarkSyncEnabled.checked = config.bookmarkSyncEnabled !== false;
@@ -1605,7 +1611,8 @@ class OptionsController {
           String(MySyncPolicy.DEFAULT_SYNC_INTERVAL_MS),
         10
       ),
-      enableRealtime: this.elements.enableRealtime?.checked ?? true
+      enableRealtime: this.elements.enableRealtime?.checked ?? true,
+      sharedLinkAutoOpen: this.elements.sharedLinkAutoOpen?.checked ?? false
     };
 
     // Keep the Bookmarks tab checkbox in sync with the Sync tab toggle

@@ -808,3 +808,52 @@ body {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
+
+/* ---------- Send this tab to device ---------- */
+
+.send-link-btn {
+  width: 100%;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  background: transparent;
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.send-link-btn:hover { background: var(--bg-tint); border-color: var(--ink-muted); }
+.send-link-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.send-link-chooser { margin-top: 8px; }
+
+.send-link-hint {
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin: 0 0 6px;
+}
+
+.send-link-devices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.send-link-device-btn {
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  background: var(--bg-inset);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.send-link-device-btn:hover { background: var(--bg-tint); border-color: var(--ink-muted); }
+.send-link-device-btn:disabled { opacity: 0.5; cursor: not-allowed; }

@@ -31,6 +31,9 @@ type Router struct {
 	mailer      *mailer.Mailer
 	rateLimiter *rateLimiter
 	realtime    *realtimeHub
+	// sharedLinkLimiter caps "send link to device" per sender device:
+	// stored rows + notifications on another device, not just requests.
+	sharedLinkLimiter *rateLimiter
 
 	// Limiters for unauthenticated auth endpoints. These are the brute-force
 	// / email-bombing defence; the per-device limiter above only covers
@@ -62,13 +65,14 @@ var (
 // NewRouter creates a new API router
 func NewRouter(db *storage.DB, cfg *config.Config) http.Handler {
 	r := &Router{
-		Router:      mux.NewRouter(),
-		db:          db,
-		config:      cfg,
-		authService: auth.NewService(db, cfg),
-		mailer:      mailer.New(cfg),
-		rateLimiter: newRateLimiter(cfg.RateLimitPerMinute, time.Minute),
-		realtime:    newRealtimeHub(),
+		Router:            mux.NewRouter(),
+		db:                db,
+		config:            cfg,
+		authService:       auth.NewService(db, cfg),
+		mailer:            mailer.New(cfg),
+		rateLimiter:       newRateLimiter(cfg.RateLimitPerMinute, time.Minute),
+		realtime:          newRealtimeHub(),
+		sharedLinkLimiter: newRateLimiter(60, time.Hour),
 
 		// Magic link: generous per IP (shared NATs), tight per email so a
 		// victim's inbox can't be flooded and tokens can't be churned.
@@ -211,6 +215,16 @@ func (r *Router) setupRoutes() {
 	history.HandleFunc("/visits", r.getHistoryVisits).Methods("GET")
 	history.HandleFunc("/clear", r.clearHistory).Methods("POST")
 	history.HandleFunc("", r.getHistory).Methods("GET")
+
+	// Send-link-to-device routes (require authentication). The paired
+	// device list the extension needs for its chooser is GET /devices
+	// above; these three queue, fetch, and ack the links themselves.
+	sharedLinks := r.PathPrefix("/shared-links").Subrouter()
+	sharedLinks.Use(r.authMiddleware)
+	sharedLinks.Use(r.rateLimitMiddleware)
+	sharedLinks.Handle("", r.sharedLinkRateLimit(http.HandlerFunc(r.createSharedLink))).Methods("POST")
+	sharedLinks.HandleFunc("/pending", r.listPendingSharedLinks).Methods("GET")
+	sharedLinks.HandleFunc("/{id}/ack", r.ackSharedLink).Methods("POST")
 
 	// Quota routes (require authentication)
 	quota := r.PathPrefix("/quota").Subrouter()

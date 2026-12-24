@@ -40,6 +40,9 @@ func (r *Router) purgeSyncedData(w http.ResponseWriter, req *http.Request) {
 		// titles, URLs); a purge that kept them would not be a purge.
 		{"bookmark_tombstones", `DELETE FROM bookmark_tombstones WHERE user_id = ?`},
 		{"dedupe_runs", `DELETE FROM dedupe_runs WHERE user_id = ?`},
+		// Queued shared links carry URLs/titles too; a purge that kept
+		// them would deliver them after the purge.
+		{"shared_links", `DELETE FROM shared_links WHERE user_id = ?`},
 	} {
 		if _, err := tx.Exec(q.sql, userID); err != nil {
 			log.Printf("purgeSyncedData: %s: %v", q.name, err)

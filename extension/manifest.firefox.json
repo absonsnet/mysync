@@ -9,7 +9,9 @@
     "alarms",
     "downloads",
     "bookmarks",
-    "history"
+    "history",
+    "contextMenus",
+    "notifications"
   ],
   "host_permissions": [
     "http://localhost/*"

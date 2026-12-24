@@ -86,7 +86,12 @@ class PopupController {
       historyView: document.getElementById('historyView'),
       historyTimeline: document.getElementById('historyTimeline'),
       historySearch: document.getElementById('historySearch'),
-      injectHistoryBtn: document.getElementById('injectHistoryBtn')
+      injectHistoryBtn: document.getElementById('injectHistoryBtn'),
+      sendLinkSection: document.getElementById('sendLinkSection'),
+      sendLinkBtn: document.getElementById('sendLinkBtn'),
+      sendLinkChooser: document.getElementById('sendLinkChooser'),
+      sendLinkHint: document.getElementById('sendLinkHint'),
+      sendLinkDevices: document.getElementById('sendLinkDevices')
     };
     this._historyItems = [];
   }
@@ -129,6 +134,7 @@ class PopupController {
     this.elements.settingsBtn.addEventListener('click', () => this.openOptions());
     this.elements.manualSyncBtn.addEventListener('click', () => this.performManualSync());
     this.elements.refreshBtn.addEventListener('click', () => this.refreshRemoteTabs());
+    this.elements.sendLinkBtn?.addEventListener('click', () => this.toggleSendLinkChooser());
     this.elements.deviceSearch?.addEventListener('input', () => this.updateRemoteDevices());
     
     this.elements.homeLink?.addEventListener('click', (e) => {
@@ -329,12 +335,117 @@ class PopupController {
     this.elements.setupSection.style.display = 'block';
     this.elements.actionsSection.style.display = 'none';
     this.elements.devicesSection.style.display = 'none';
+    if (this.elements.sendLinkSection) {
+      this.elements.sendLinkSection.style.display = 'none';
+    }
   }
 
   hideSetupSection() {
     this.elements.setupSection.style.display = 'none';
     this.elements.actionsSection.style.display = 'block';
     this.elements.devicesSection.style.display = 'block';
+    if (this.elements.sendLinkSection) {
+      this.elements.sendLinkSection.style.display = 'block';
+    }
+  }
+
+  /**
+   * Send-this-tab chooser: list the other paired devices (GET /devices,
+   * cached list as offline fallback), then queue the active tab's
+   * URL/title for the chosen one. The background context menu offers
+   * the same send for any link/page; this is the popup surface.
+   */
+  async toggleSendLinkChooser() {
+    const chooser = this.elements.sendLinkChooser;
+    if (!chooser) {
+      return;
+    }
+    const opening = chooser.style.display === 'none';
+    chooser.style.display = opening ? 'block' : 'none';
+    this.elements.sendLinkBtn?.setAttribute('aria-expanded', String(opening));
+    if (!opening) {
+      return;
+    }
+    const list = this.elements.sendLinkDevices;
+    const hint = this.elements.sendLinkHint;
+    list.textContent = '';
+    hint.textContent = 'Loading devices…';
+    try {
+      const config = await this.storage.getConfig();
+      if (!config.serverUrl || !config.deviceToken) {
+        hint.textContent = 'Pair this browser first.';
+        return;
+      }
+      this.apiClient.configure(config.serverUrl, config.deviceToken);
+      let devices = null;
+      try {
+        const response = await this.apiClient.getDevices();
+        devices = response && Array.isArray(response.devices) ? response.devices : [];
+        await this.storage.setCachedDevicesList(devices);
+        // Keep the background context menu in step with this list.
+        try {
+          const sent = ext.runtime.sendMessage({ type: 'REFRESH_SHARED_LINK_MENU' });
+          if (sent && typeof sent.catch === 'function') {
+            sent.catch(() => {});
+          }
+        } catch (e) {
+          // Background asleep; its next startup refresh covers this.
+        }
+      } catch (e) {
+        const cached = await this.storage.getCachedDevicesList();
+        devices = cached && Array.isArray(cached.devices) ? cached.devices : null;
+        if (!devices) {
+          throw e;
+        }
+      }
+      const ownId = config.deviceId ||
+        (await this.storage.getDeviceInfo())?.id || '';
+      const targets = MySyncPolicy.sharedLinkTargets(devices, ownId);
+      if (targets.length === 0) {
+        hint.textContent = 'No other paired devices. Pair another browser to send links to it.';
+        return;
+      }
+      hint.textContent = 'Choose a device:';
+      for (const target of targets) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'send-link-device-btn';
+        btn.textContent = target.title;
+        btn.addEventListener('click', () => this.sendCurrentTabToDevice(target, btn));
+        list.appendChild(btn);
+      }
+    } catch (error) {
+      logger.warn('Send-link chooser failed:', error);
+      hint.textContent = 'Could not load devices: ' + ((error && error.message) || 'network error');
+    }
+  }
+
+  async sendCurrentTabToDevice(target, btn) {
+    try {
+      const tabs = await ext.tabs.query({ active: true, currentWindow: true });
+      const tab = tabs && tabs[0];
+      if (!tab || !MySyncPolicy.isSyncableUrl(tab.url || '')) {
+        this.showError('Only http/https tabs can be sent to a device.');
+        return;
+      }
+      const config = await this.storage.getConfig();
+      this.apiClient.configure(config.serverUrl, config.deviceToken);
+      if (btn) {
+        btn.disabled = true;
+      }
+      await this.apiClient.sendSharedLink(target.deviceId, tab.url, tab.title || '');
+      this.elements.sendLinkChooser.style.display = 'none';
+      this.elements.sendLinkBtn?.setAttribute('aria-expanded', 'false');
+      this.showSuccessToast(`Link sent to ${target.title}.`);
+    } catch (error) {
+      logger.warn('Send current tab failed:', error);
+      this.showError(
+        `Could not send link to ${target.title}: ${(error && error.message) || 'network error'}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+      }
+    }
   }
 
   async updateSyncInfo(status) {

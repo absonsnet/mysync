@@ -102,6 +102,8 @@ periodic polling.
 | `storage` | Store configuration, the device token, sync state, queues, and caches in extension-local storage. |
 | `alarms` | Periodic sync/heartbeat wake-ups (MV3 workers sleep). |
 | `downloads` | Save exports you trigger (history/session JSON, data export) via the browser download flow. |
+| `contextMenus` | The "Send to device" right-click submenu (link + page contexts) listing your other paired devices. Only the clicked link/page URL is read, on click. |
+| `notifications` | "Link from <device>" notification when another paired device sends you a link (click opens it), plus send success/failure notices. |
 | `offscreen` (Chrome only) | Hold the realtime WebSocket in an offscreen document. No page content is read. |
 | Host: `http://localhost/*` | Talk to a locally running MySync server during setup/testing. |
 | Optional host: `https://*/*`, `http://*/*` | **Not granted at install.** At pairing, the extension requests permission for exactly your server's origin (e.g. `https://sync.example.com/*`) — never a wildcard in practice. Declining still lets it try via the server's CORS policy. |
