@@ -1,5 +1,5 @@
 // Popup JavaScript - Main UI controller
-/* global APIClient, StorageManager, formatQuotaSizeLabel, quotaBarPercent, bindTabFaviconImg, MySyncPolicy */
+/* global APIClient, StorageManager, formatQuotaSizeLabel, quotaBarPercent, bindTabFaviconImg, MySyncPolicy, MySyncTabSearch */
 
 const ext = typeof browser !== 'undefined' ? browser : chrome;
 
@@ -66,6 +66,7 @@ class PopupController {
       devicesLoading: document.getElementById('devicesLoading'),
       devicesEmpty: document.getElementById('devicesEmpty'),
       deviceSearch: document.getElementById('deviceSearch'),
+      deviceSearchCount: document.getElementById('deviceSearchCount'),
       quotaFill: document.getElementById('quotaFill'),
       quotaUsage: document.getElementById('quotaUsage'),
       quotaLimit: document.getElementById('quotaLimit'),
@@ -94,6 +95,11 @@ class PopupController {
       sendLinkDevices: document.getElementById('sendLinkDevices')
     };
     this._historyItems = [];
+    // Devices the user expanded in the non-search view. Searching
+    // auto-expands matches without touching this set, so clearing the
+    // search restores exactly the expansion state from before it.
+    this._expandedDeviceKeys = new Set();
+    this._devicesRenderSeq = 0;
   }
 
   async initialize() {
@@ -136,6 +142,20 @@ class PopupController {
     this.elements.refreshBtn.addEventListener('click', () => this.refreshRemoteTabs());
     this.elements.sendLinkBtn?.addEventListener('click', () => this.toggleSendLinkChooser());
     this.elements.deviceSearch?.addEventListener('input', () => this.updateRemoteDevices());
+    // The native clear button / Esc on a search input fires 'search'.
+    this.elements.deviceSearch?.addEventListener('search', () => this.updateRemoteDevices());
+    this.elements.deviceSearch?.addEventListener('keydown', (e) => {
+      // Esc clears an active search and restores the grouped view,
+      // keeping focus in the box; with nothing typed it keeps its
+      // default job (closing the popup).
+      if (e.key === 'Escape' && this.elements.deviceSearch.value) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.elements.deviceSearch.value = '';
+        this.updateRemoteDevices();
+        this.elements.deviceSearch.focus();
+      }
+    });
     
     this.elements.homeLink?.addEventListener('click', (e) => {
       e.preventDefault();
@@ -467,54 +487,34 @@ class PopupController {
   }
 
   planDeviceTabLayout(tabs, maxPerDevice, searchTerm) {
-    let tabsFiltered = tabs || [];
-    const totalCount = (tabs || []).length;
-    if (searchTerm) {
-      tabsFiltered = tabsFiltered.filter((tab) => {
-        const n = this.normalizeTab(tab);
-        return `${n.title} ${n.url}`.toLowerCase().includes(searchTerm);
-      });
-    }
-    const grouped = this.groupTabsByWindow(tabsFiltered);
-    const windowKeys = Object.keys(grouped).sort((a, b) => {
-      const na = Number(a);
-      const nb = Number(b);
-      if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
-      return String(a).localeCompare(String(b));
-    });
-    const ordinalMap = new Map();
-    windowKeys.forEach((k, i) => ordinalMap.set(k, i + 1));
+    return MySyncTabSearch.planDeviceTabLayout(tabs, maxPerDevice, searchTerm);
+  }
 
-    const allInWindows = {};
-    for (const wk of windowKeys) {
-      allInWindows[wk] = (grouped[wk] || []).map((t) => this.normalizeTab(t));
+  /** Local tabs for the search-only "This device" group. */
+  async fetchLocalTabsForSearch() {
+    try {
+      const tabs = await ext.tabs.query({});
+      return (tabs || []).filter((tab) => !tab.incognito);
+    } catch (e) {
+      logger.warn('Could not list local tabs for search:', e);
+      return [];
     }
+  }
 
-    let budget = maxPerDevice;
-    const visibleGrouped = {};
-    let totalHidden = 0;
-    for (const wk of windowKeys) {
-      const list = grouped[wk] || [];
-      if (budget <= 0) {
-        totalHidden += list.length;
-        continue;
-      }
-      const take = list.slice(0, budget);
-      visibleGrouped[wk] = take.map((t) => this.normalizeTab(t));
-      const left = list.length - take.length;
-      totalHidden += left;
-      budget -= take.length;
+  updateSearchCount(searching, matchedCount) {
+    const el = this.elements.deviceSearchCount;
+    if (!el) {
+      return;
     }
-    return {
-      visibleGrouped,
-      ordinalMap,
-      allInWindows,
-      totalHidden,
-      searchTerm,
-      matchedCount: tabsFiltered.length,
-      totalCount,
-      windowKeys
-    };
+    if (!searching) {
+      el.style.display = 'none';
+      el.textContent = '';
+      return;
+    }
+    el.textContent = matchedCount === 1
+      ? '1 matching tab'
+      : `${matchedCount} matching tabs`;
+    el.style.display = 'block';
   }
 
   async updateRemoteDevices(syncStatus) {
@@ -538,6 +538,7 @@ class PopupController {
       }
     };
 
+    const renderSeq = ++this._devicesRenderSeq;
     try {
       devicesLoading.style.display = 'block';
       devicesEmpty.style.display = 'none';
@@ -551,40 +552,69 @@ class PopupController {
 
       devicesLoading.style.display = 'none';
 
-      if (!remoteTabs || remoteTabs.length === 0) {
-        devicesEmpty.style.display = 'block';
-        return;
-      }
-
       const deviceInfo = await this.storage.getDeviceInfo();
-      const otherDevices = remoteTabs.filter((device) => device.device_id !== deviceInfo.id);
-      if (otherDevices.length === 0) {
-        devicesEmpty.style.display = 'block';
-        return;
-      }
+      const otherDevices = (remoteTabs || []).filter(
+        (device) => device.device_id !== deviceInfo.id
+      );
+      const searchTerm = this.elements.deviceSearch?.value.trim() || '';
+      const searching = MySyncTabSearch.searchWords(searchTerm).length > 0;
 
-      const searchTerm = this.elements.deviceSearch?.value.trim().toLowerCase() || '';
-      
+      // Local tabs join the results only while searching, as a
+      // "This device" group ahead of the other devices; the
+      // non-search view is unchanged. Local search also works when
+      // no other device is paired yet.
+      const groups = [];
+      if (searching) {
+        groups.push({
+          key: '__local__',
+          label: 'This device',
+          browser: deviceInfo.browser,
+          isLocal: true,
+          tabs: await this.fetchLocalTabsForSearch()
+        });
+      }
+      for (const device of otherDevices) {
+        groups.push({
+          key: device.device_id || device.device_name || 'unknown-device',
+          label: device.device_name ||
+            (device.device_id ? device.device_id.slice(-8) : 'Unknown Device'),
+          browser: device.browser,
+          isLocal: false,
+          tabs: device.tabs || []
+        });
+      }
+      const planned = MySyncTabSearch.planTabSearchGroups(groups, maxTabs, searchTerm);
+      if (renderSeq !== this._devicesRenderSeq) {
+        return; // A newer keystroke/render superseded this one.
+      }
+      this.updateSearchCount(planned.searching, planned.matchedCount);
+
       // Clear right before appending to prevent async race conditions
       devicesList.querySelectorAll('.device-item').forEach((item) => item.remove());
-      
+
       let renderedDevices = 0;
-      for (const device of otherDevices) {
-        const el = this.createDeviceElement(device, { searchTerm, maxTabs, showFavicons });
+      let renderedRemote = 0;
+      for (const group of planned.groups) {
+        const el = this.createDeviceElement(group, { searchTerm, showFavicons });
         if (el) {
           devicesList.appendChild(el);
           renderedDevices++;
+          if (!group.isLocal) {
+            renderedRemote++;
+          }
         }
       }
 
       if (renderedDevices === 0) {
         devicesEmpty.style.display = 'block';
-        devicesEmpty.textContent = searchTerm ? 'No tabs match your search.' : 'No other devices found.';
+        devicesEmpty.textContent = searching
+          ? 'No tabs match your search.'
+          : 'No other devices found. Install the extension on other browsers to see their tabs here.';
         return;
       }
 
       const useCacheUi =
-        renderedDevices > 0 &&
+        renderedRemote > 0 &&
         (syncStatus.serverReachable === false ||
           (typeof navigator !== 'undefined' && navigator.onLine === false));
       if (notice && useCacheUi) {
@@ -603,38 +633,44 @@ class PopupController {
       devicesLoading.style.display = 'none';
       devicesEmpty.style.display = 'block';
       devicesEmpty.textContent = 'Failed to load devices';
+      this.updateSearchCount(false, 0);
       hideCacheNotice();
     }
   }
 
-  createDeviceElement(device, { searchTerm, maxTabs, showFavicons }) {
-    const plan = this.planDeviceTabLayout(device.tabs || [], maxTabs, searchTerm);
-    if (plan.matchedCount === 0 && searchTerm) {
-      return null;
-    }
+  createDeviceElement(group, { searchTerm, showFavicons }) {
+    const plan = group.plan;
     // No search term: a zero-tab device still renders, with 0 tabs, so
     // "device paired but idle" is distinguishable from "device gone".
+    // While searching, planTabSearchGroups already dropped groups with
+    // no matches and planned the rest expanded; outside a search the
+    // user's own expansion choices are restored.
+    const expanded = MySyncTabSearch.resolveGroupExpanded(
+      plan, group.key, this._expandedDeviceKeys);
 
     const deviceDiv = document.createElement('div');
-    deviceDiv.className = 'device-item';
+    deviceDiv.className = expanded ? 'device-item expanded' : 'device-item';
+    deviceDiv.dataset.deviceKey = group.key;
+    if (group.isLocal) {
+      deviceDiv.classList.add('device-item-local');
+    }
 
     const headerDiv = document.createElement('div');
     headerDiv.className = 'device-header';
     headerDiv.setAttribute('role', 'button');
     headerDiv.setAttribute('tabindex', '0');
-    headerDiv.setAttribute('aria-expanded', 'false');
+    headerDiv.setAttribute('aria-expanded', String(expanded));
 
     const nameDiv = document.createElement('div');
     nameDiv.className = 'device-name';
 
     const browserIcon = document.createElement('div');
     browserIcon.className = 'browser-icon';
-    browserIcon.style.background = this.getBrowserColor(device.browser);
-    browserIcon.textContent = (device.browser || '?').charAt(0).toUpperCase();
+    browserIcon.style.background = this.getBrowserColor(group.browser);
+    browserIcon.textContent = (group.browser || '?').charAt(0).toUpperCase();
     nameDiv.appendChild(browserIcon);
 
-    const deviceLabel = device.device_name || (device.device_id ? device.device_id.slice(-8) : 'Unknown Device');
-    nameDiv.appendChild(document.createTextNode(deviceLabel));
+    nameDiv.appendChild(document.createTextNode(group.label));
 
     const chevron = document.createElement('span');
     chevron.className = 'device-chevron';
@@ -644,7 +680,7 @@ class PopupController {
 
     const tabCount = document.createElement('span');
     tabCount.className = 'tab-count';
-    if (searchTerm) {
+    if (plan.searching) {
       tabCount.textContent = `${plan.matchedCount} / ${plan.totalCount}`;
       tabCount.title = 'Matching / total tabs on device';
     } else {
@@ -656,7 +692,9 @@ class PopupController {
 
     const tabsList = document.createElement('div');
     tabsList.className = 'tabs-list';
-    tabsList.setAttribute('hidden', '');
+    if (!expanded) {
+      tabsList.setAttribute('hidden', '');
+    }
 
     const keysWithVisible = plan.windowKeys.filter((wk) => (plan.visibleGrouped[wk] || []).length > 0);
     for (const windowId of keysWithVisible) {
@@ -673,23 +711,29 @@ class PopupController {
       winTitle.className = 'window-title';
       winTitle.textContent = `Window ${ord} · ${nAll} tab${nAll === 1 ? '' : 's'}`;
 
-      const openAllBtn = document.createElement('button');
-      openAllBtn.type = 'button';
-      openAllBtn.className = 'open-window-btn';
-      openAllBtn.textContent = nAll > 1 ? 'Open all' : 'Open';
-      openAllBtn.title = 'Open these URLs in a new window';
-      openAllBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const urls = allInWin.map((t) => t.url).filter(Boolean);
-        this.openWindowTabs(urls);
-      });
-
       winBar.appendChild(winTitle);
-      winBar.appendChild(openAllBtn);
+      if (!group.isLocal) {
+        const openAllBtn = document.createElement('button');
+        openAllBtn.type = 'button';
+        openAllBtn.className = 'open-window-btn';
+        openAllBtn.textContent = nAll > 1 ? 'Open all' : 'Open';
+        openAllBtn.title = 'Open these URLs in a new window';
+        openAllBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const urls = allInWin.map((t) => t.url).filter(Boolean);
+          this.openWindowTabs(urls);
+        });
+        winBar.appendChild(openAllBtn);
+      }
       tabsList.appendChild(winBar);
 
       for (const tab of visibleTabs) {
-        tabsList.appendChild(this.createTabElement(tab, { showWindowPill: false, showFavicon: showFavicons }));
+        tabsList.appendChild(this.createTabElement(tab, {
+          showWindowPill: false,
+          showFavicon: showFavicons,
+          searchTerm,
+          isLocal: !!group.isLocal
+        }));
       }
     }
 
@@ -717,6 +761,15 @@ class PopupController {
         headerDiv.setAttribute('aria-expanded', 'true');
         deviceDiv.classList.add('expanded');
       }
+      // Only non-search toggles are remembered: collapsing a device
+      // mid-search must not change what clearing the search restores.
+      if (!plan.searching) {
+        if (isOpen) {
+          this._expandedDeviceKeys.delete(group.key);
+        } else {
+          this._expandedDeviceKeys.add(group.key);
+        }
+      }
     };
     headerDiv.addEventListener('click', toggle);
     headerDiv.addEventListener('keydown', (e) => {
@@ -731,7 +784,7 @@ class PopupController {
     return deviceDiv;
   }
 
-  createTabElement(tab, { showWindowPill, showFavicon } = {}) {
+  createTabElement(tab, { showWindowPill, showFavicon, searchTerm, isLocal } = {}) {
     const normalized = this.normalizeTab(tab);
     const tabDiv = document.createElement('div');
     tabDiv.className = 'tab-item';
@@ -757,11 +810,11 @@ class PopupController {
     infoDiv.className = 'tab-info';
     const title = document.createElement('div');
     title.className = 'tab-title';
-    title.textContent = normalized.title || 'Untitled';
+    this.appendHighlightedText(title, normalized.title || 'Untitled', searchTerm);
     title.title = normalized.title;
     const url = document.createElement('div');
     url.className = 'tab-url';
-    url.textContent = this.formatURL(normalized.url);
+    this.appendHighlightedText(url, this.formatURL(normalized.url), searchTerm);
     url.title = normalized.url;
     infoDiv.appendChild(title);
     infoDiv.appendChild(url);
@@ -774,29 +827,57 @@ class PopupController {
       tabDiv.appendChild(windowDiv);
     }
 
-    tabDiv.addEventListener('click', () => this.openTab(normalized.url));
+    if (isLocal) {
+      tabDiv.title = 'Switch to this tab';
+      tabDiv.addEventListener('click', () => this.focusLocalTab(normalized));
+    } else {
+      tabDiv.addEventListener('click', () => this.openTab(normalized.url));
+    }
     return tabDiv;
   }
 
+  /**
+   * Append `text` to `el`, wrapping search matches in <mark>. Built
+   * from text nodes only — tab titles/URLs are untrusted and never go
+   * through innerHTML.
+   */
+  appendHighlightedText(el, text, searchTerm) {
+    for (const segment of MySyncTabSearch.highlightSegments(text, searchTerm)) {
+      if (segment.matched) {
+        const mark = document.createElement('mark');
+        mark.className = 'tab-search-match';
+        mark.textContent = segment.text;
+        el.appendChild(mark);
+      } else {
+        el.appendChild(document.createTextNode(segment.text));
+      }
+    }
+  }
+
+  /** Switch to an already-open local tab and focus its window. */
+  async focusLocalTab(tab) {
+    try {
+      if (tab.id == null) {
+        throw new Error('tab is no longer open');
+      }
+      await ext.tabs.update(tab.id, { active: true });
+      if (tab.windowId && ext.windows && ext.windows.update) {
+        await ext.windows.update(tab.windowId, { focused: true });
+      }
+      window.close();
+    } catch (error) {
+      logger.warn('Failed to switch to local tab:', error);
+      this.showError('Could not switch to that tab — it may have been closed.');
+      this.updateRemoteDevices();
+    }
+  }
+
   normalizeTab(tab) {
-    return {
-      url: tab.url,
-      title: tab.title,
-      faviconUrl: tab.faviconUrl || tab.favicon_url,
-      windowId: tab.windowId || tab.window_id || 0
-    };
+    return MySyncTabSearch.normalizeTab(tab);
   }
 
   groupTabsByWindow(tabs) {
-    return (tabs || []).reduce((acc, tab) => {
-      const normalized = this.normalizeTab(tab);
-      const key = String(normalized.windowId || 0);
-      if (!acc[key]) {
-        acc[key] = [];
-      }
-      acc[key].push(tab);
-      return acc;
-    }, {});
+    return MySyncTabSearch.groupTabsByWindow(tabs);
   }
 
   async openWindowTabs(urls) {

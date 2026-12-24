@@ -33,6 +33,7 @@ module.exports = (env, argv) => {
     'shared/storage': './shared/storage.js',
     'shared/quota-ui': './shared/quota-ui.js',
     'shared/tab-favicon': './shared/tab-favicon.js',
+    'shared/tab-search': './shared/tab-search.js',
     // Background: one bundle in the same load order as the Firefox
     // manifest's background.scripts / Chrome's service-worker.js.
     'src/background/background': [

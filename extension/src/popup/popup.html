@@ -83,7 +83,8 @@
         <p class="cache-notice" id="devicesCacheNotice" style="display: none;" role="status" aria-live="polite"></p>
         
         <div class="devices-search">
-          <input type="search" id="deviceSearch" placeholder="Search tabs" autocomplete="off">
+          <input type="search" id="deviceSearch" placeholder="Search tabs on all devices" autocomplete="off" aria-label="Search tabs on all devices">
+          <p class="devices-search-count" id="deviceSearchCount" style="display: none;" role="status" aria-live="polite"></p>
         </div>
         
         <div class="devices-list" id="devicesList">
@@ -155,6 +156,7 @@
   <script src="../../shared/storage.js"></script>
   <script src="../../shared/quota-ui.js"></script>
   <script src="../../shared/tab-favicon.js"></script>
+  <script src="../../shared/tab-search.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -355,6 +355,17 @@ body {
   background: var(--bg-panel);
 }
 .devices-search input::placeholder { color: var(--ink-faint); }
+.devices-search-count {
+  margin: 6px 2px 0;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+mark.tab-search-match {
+  background: var(--accent-tint);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
 
 .devices-list {
   max-height: 300px;
