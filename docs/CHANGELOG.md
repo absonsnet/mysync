@@ -5,7 +5,7 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
-## [Unreleased]
+## [MySync 1.5.0] — 2026-12-24
 
 - Extension UI rebuilt to the approved design: blue accent from the
   icon on neutral surfaces, rounded cards, system font, status colours
@@ -18,7 +18,7 @@ Changelog.
   separated destructive actions. Dark mode mirrors via
   `prefers-color-scheme` (explicit theme choice still honoured).
   All settings, flows and behaviours preserved; store screenshots
-  predate this design and need refreshing before the next submission.
+  predate this design and will be refreshed in a follow-up.
 
 - Credential email now fails closed when SMTP is enabled but `DOMAIN`
   is unset: device magic links and web sign-in links are refused

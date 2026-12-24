@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MySync",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Sync tabs, bookmarks and history across Chrome and Firefox with your self-hosted MySync server",
   "permissions": [
     "tabs",
