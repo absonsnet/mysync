@@ -209,7 +209,7 @@ func (s *Service) RevokeWebSession(token string) error {
 // DevWebLogin creates-or-gets a user and starts a web session without
 // email. DEV_MODE only — the caller gates on config, mirroring DevLogin.
 func (s *Service) DevWebLogin(email string) (string, time.Time, error) {
-	user, err := s.createOrGetUser(email)
+	user, err := s.createOrGetUserMode(email, true)
 	if err != nil {
 		return "", time.Time{}, err
 	}

@@ -127,6 +127,18 @@ func (r *Router) createSharedLink(w http.ResponseWriter, req *http.Request) {
 		CreatedAt:        now,
 		ExpiresAt:        now.Add(sharedLinkTTL),
 	}
+	// Sweep expired rows for everyone (offline targets otherwise
+	// accumulate forever) and cap pending per target.
+	_, _ = r.db.Exec(`DELETE FROM shared_links WHERE expires_at <= ?`, now)
+	var pending int
+	if err := r.db.QueryRow(
+		`SELECT COUNT(*) FROM shared_links
+		 WHERE user_id = ? AND target_device_id = ? AND expires_at > ?`,
+		userID, payload.TargetDeviceID, now,
+	).Scan(&pending); err == nil && pending >= maxPendingSharedLinks {
+		writeError(w, "That device already has too many undelivered links", http.StatusTooManyRequests)
+		return
+	}
 	if _, err := r.db.Exec(`
 		INSERT INTO shared_links
 			(id, user_id, sender_device_id, sender_device_name,

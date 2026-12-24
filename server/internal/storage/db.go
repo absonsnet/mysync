@@ -22,7 +22,8 @@ func NewDB(databaseURL string) (*DB, error) {
 	// Create directory if it doesn't exist (for SQLite)
 	if filepath.Ext(databaseURL) == ".db" {
 		dir := filepath.Dir(databaseURL)
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		// History/bookmarks are private: owner-only data dir.
+		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, fmt.Errorf("failed to create data directory: %w", err)
 		}
 	}
@@ -50,6 +51,11 @@ func NewDB(databaseURL string) (*DB, error) {
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("failed to ping database: %w", err)
+	}
+	// Tighten DB/WAL/SHM to owner-only (also fixes pre-existing files
+	// created under a permissive umask).
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Chmod(databaseURL+suffix, 0600)
 	}
 
 	return &DB{db}, nil

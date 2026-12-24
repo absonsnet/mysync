@@ -360,16 +360,43 @@ func validateBookmarkNodes(nodes []models.BookmarkNode) (clean []normalizedNode,
 		out = append(out, normalizedNode{ID: rn.id, ParentID: p, Title: rn.title, URL: rn.url, Position: rn.position})
 	}
 
-	// Walking upward from every kept node must terminate (kept-node cycle).
+	// Depth + cycle check in linear time (memoised): walking upward
+	// from every node is O(n^2) on a deep chain and, inside the PUT
+	// transaction on the single DB connection, freezes every user.
+	// Real bookmark trees are shallow; cap depth well above any real
+	// tree so dedupe recursion/ancestor walks stay bounded too.
+	const maxBookmarkDepth = 100
+	depth := make(map[string]int, len(resolvedParent))
 	for id := range resolvedParent {
-		seen := map[string]bool{id: true}
-		cur := resolvedParent[id]
+		if _, done := depth[id]; done {
+			continue
+		}
+		var path []string
+		seen := map[string]bool{}
+		cur := id
 		for cur != "" {
+			if d, done := depth[cur]; done {
+				for i, p := range path {
+					depth[p] = d + len(path) - i
+				}
+				path = nil
+				break
+			}
 			if seen[cur] {
 				return nil, 0, "Bookmark tree contains a parent cycle at: " + cur
 			}
 			seen[cur] = true
+			path = append(path, cur)
+			if len(path) > maxBookmarkDepth {
+				return nil, 0, "Bookmark tree is nested too deeply"
+			}
 			cur = resolvedParent[cur]
+		}
+		for i, p := range path {
+			depth[p] = len(path) - i
+		}
+		if depth[id] > maxBookmarkDepth {
+			return nil, 0, "Bookmark tree is nested too deeply"
 		}
 	}
 

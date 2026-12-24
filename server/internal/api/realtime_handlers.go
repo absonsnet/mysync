@@ -93,14 +93,13 @@ type realtimeClient struct {
 	deviceID string
 	send     chan string
 	done     chan struct{}
+	doneOnce sync.Once
 }
 
 func (c *realtimeClient) closeDone() {
-	select {
-	case <-c.done:
-	default:
-		close(c.done)
-	}
+	// Check-then-close raced: revocation notify vs handler teardown
+	// could double-close and panic the request goroutine.
+	c.doneOnce.Do(func() { close(c.done) })
 }
 
 // realtimeHub tracks live streams per user. It lives on the Router (not in

@@ -58,7 +58,10 @@ func (r *Router) uploadSnapshot(w http.ResponseWriter, req *http.Request) {
 		tab.URL = strings.TrimSpace(tab.URL)
 		tab.Title = truncateRunes(tab.Title, maxTitleRunes)
 		tab.FaviconURL = sanitizeFaviconURL(tab.FaviconURL)
-		if tab.LastActiveAt.IsZero() {
+		if tab.LastActiveAt.IsZero() ||
+			tab.LastActiveAt.After(time.Now().Add(maxEventClockSkew)) {
+			// Clamp like events: a far-future snapshot timestamp would
+			// make every later event/close for the tab look stale.
 			tab.LastActiveAt = time.Now()
 		}
 		tab.LastActiveAt = tab.LastActiveAt.UTC()
