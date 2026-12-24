@@ -27,6 +27,10 @@ configured server, so your other paired browsers can receive it:
   when history sync first runs for an account.
 - **Device/account data:** the email address identifying your account,
   device names you set, browser type, and last-seen times.
+- **Links you send to a device:** when you use "Send to device", the
+  link URL and title (http/https only) are stored on your server,
+  addressed to the one paired device you chose, until that device
+  receives it or 7 days pass — then it is deleted.
 
 What never syncs:
 
@@ -104,6 +108,9 @@ extension options, and pause sync entirely.
 
 The extension requests only the permissions it uses: `tabs`, `bookmarks`,
 `history`, `storage`, `alarms`, `downloads` (for exports you trigger),
+`contextMenus` (the "Send to device" right-click menu; it reads only the
+link/page URL you clicked on), `notifications` (to tell you a link arrived
+from another of your devices, and whether a send succeeded),
 `offscreen` on Chrome (to hold the realtime connection; no page content is
 read), host access to `http://localhost/*` (local server setup), and
 *optional* host access that is requested at pairing time for exactly your

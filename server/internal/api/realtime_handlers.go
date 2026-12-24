@@ -184,6 +184,39 @@ func (r *Router) notifyUser(userID, payload string) {
 	}
 }
 
+// notifyDevice delivers payload only to the streams of one device of
+// the user — a shared link is addressed to a single device, and the
+// account's other devices have no business receiving its URL. Same
+// snapshot-then-send, never-block discipline as notify.
+func (h *realtimeHub) notifyDevice(userID, deviceID, payload string) {
+	h.mu.Lock()
+	set := h.clients[userID]
+	clients := make([]*realtimeClient, 0, len(set))
+	for c := range set {
+		if c.deviceID == deviceID {
+			clients = append(clients, c)
+		}
+	}
+	h.mu.Unlock()
+
+	for _, c := range clients {
+		select {
+		case c.send <- payload:
+		default:
+			// Slow consumer drops the nudge; the stored link is
+			// fetched on its next startup/periodic check.
+		}
+	}
+}
+
+// notifyDevice is the Router-level entry point for device-addressed
+// events (shared links).
+func (r *Router) notifyDevice(userID, deviceID, payload string) {
+	if r.realtime != nil {
+		r.realtime.notifyDevice(userID, deviceID, payload)
+	}
+}
+
 // handleWebSocket handles GET /realtime/ws
 func (r *Router) handleWebSocket(w http.ResponseWriter, req *http.Request) {
 	userID := getUserID(req.Context())

@@ -69,6 +69,13 @@
       historyBackfillEnabled: true,
       /** Whether to sync history (GET /history cache + browser history backfill). */
       historySyncEnabled: true,
+      /**
+       * Send-link-to-device: open received links in a tab immediately
+       * instead of showing a notification to click. Off by default —
+       * a link arriving from another device must not steal focus
+       * unless the user asked for exactly that.
+       */
+      sharedLinkAutoOpen: false,
       /** auto | light | dark (options/popup theme). */
       theme: 'auto'
     };
@@ -436,6 +443,8 @@
       'historyEventsCache',
       'cachedQuotaResponse',
       'cachedDevicesList',
+      'handledSharedLinkIds',
+      'sharedLinkNotificationUrls',
       'serverEpoch',
       'lastExtensionActivityAt',
       'browserHistoryImported'
@@ -600,6 +609,8 @@
       'historyEventsCache',
       'cachedQuotaResponse',
       'cachedDevicesList',
+      'handledSharedLinkIds',
+      'sharedLinkNotificationUrls',
       'serverEpoch',
       'bookmarkLocalWinsMigrationNotice',
       'diagnosticsSnapshot',
@@ -698,10 +709,11 @@
       'config', 'deviceInfo', 'preferences', 'syncState', 'stats',
       'tabCache', 'bookmarkIdMaps', 'bookmarkSyncState',
       'historyEventsCache', 'cachedQuotaResponse', 'cachedDevicesList',
-      'diagnosticsSnapshot'
+      'sharedLinkNotificationUrls', 'diagnosticsSnapshot'
     ]);
     const arrayKeys = new Set([
-      'tabSnapshot', 'queuedEvents', 'remoteTabs', 'errorLog', 'bookmarkTrash'
+      'tabSnapshot', 'queuedEvents', 'remoteTabs', 'errorLog', 'bookmarkTrash',
+      'handledSharedLinkIds'
     ]);
     const numberKeys = new Set([
       'remoteTabsUpdated', 'lastExtensionActivityAt'
@@ -761,7 +773,7 @@
     const booleanFields = new Set([
       'syncEnabled', 'enableRealtime', 'bookmarkSyncEnabled',
       'bookmarkLocalWinsAcknowledged', 'historyBackfillEnabled',
-      'historySyncEnabled', 'enableNotifications'
+      'historySyncEnabled', 'enableNotifications', 'sharedLinkAutoOpen'
     ]);
     const numberFields = new Set(['syncInterval', 'lastTokenRefreshAttemptAt']);
     const enumFields = {

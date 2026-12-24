@@ -7,6 +7,18 @@ Changelog.
 
 ## [Unreleased]
 
+- Send link to device: right-click a link or page and choose
+  "Send to device" → one of your other paired devices, or use
+  "Send this tab to device" in the popup. The link is queued on your
+  server for that device only (same account, http/https only, expires
+  after 7 days if undelivered) and pushed in real time when the device
+  is connected. The receiving browser shows a "Link from <device>"
+  notification you click to open it; an options toggle (off by
+  default) opens received links automatically instead. Handled links
+  are deleted from the server. New extension permissions:
+  `contextMenus` (the Send to device menu) and `notifications`
+  (received-link and send-result notifications).
+
 - Server account dedupe: same-URL copies in different folders or under
   different titles are now actionable instead of report-only. Each URL
   lists its copies with full folder path and title; pick the copy to

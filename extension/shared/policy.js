@@ -138,6 +138,194 @@
     return Array.from(byId.values());
   }
 
+
+  // ------------------------------------------------------------------
+  // Send link to device ("shared links"). Pure helpers shared by the
+  // background (context menu + receiver), the popup chooser, and tests,
+  // so the menu, the send payload, and the receive decision can never
+  // diverge between contexts.
+  // ------------------------------------------------------------------
+
+  /** Context-menu id prefix; the target device id follows it. */
+  const SHARED_LINK_MENU_PREFIX = 'mysync-send-link:';
+  /** How long a handled link id is remembered for dedupe (server TTL is 7d). */
+  const SHARED_LINK_SEEN_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+  const SHARED_LINK_SEEN_MAX = 200;
+
+  function sharedLinkDeviceName(device) {
+    if (!device || typeof device !== 'object') {
+      return 'Device';
+    }
+    const name = device.device_name || device.deviceName || device.name || '';
+    return String(name).trim() || 'Device';
+  }
+
+  /**
+   * Other paired devices a link can be sent to: the GET /devices list
+   * minus this device and minus revoked entries (the server already
+   * filters revoked devices out; the filter here keeps a stale cache
+   * honest). Returns [{deviceId, title}] in list order.
+   */
+  function sharedLinkTargets(devices, ownDeviceId) {
+    const own = String(ownDeviceId || '');
+    const seen = new Set();
+    const targets = [];
+    for (const device of Array.isArray(devices) ? devices : []) {
+      const id = deviceIdOf(device);
+      if (!id || id === own || seen.has(id)) {
+        continue;
+      }
+      if (device.revoked_at || device.revokedAt) {
+        continue;
+      }
+      seen.add(id);
+      targets.push({ deviceId: id, title: sharedLinkDeviceName(device) });
+    }
+    return targets;
+  }
+
+  /** Context-menu child items for the "Send to device" submenu. */
+  function sharedLinkMenuItems(devices, ownDeviceId) {
+    return sharedLinkTargets(devices, ownDeviceId).map((target) => ({
+      id: SHARED_LINK_MENU_PREFIX + target.deviceId,
+      deviceId: target.deviceId,
+      title: target.title
+    }));
+  }
+
+  /** Target device id encoded in a context-menu item id, or ''. */
+  function sharedLinkTargetFromMenuId(menuItemId) {
+    const id = String(menuItemId || '');
+    return id.startsWith(SHARED_LINK_MENU_PREFIX)
+      ? id.slice(SHARED_LINK_MENU_PREFIX.length)
+      : '';
+  }
+
+  /**
+   * The link a context-menu click refers to: the clicked link when
+   * there is one (its title is unknown, so none is invented), else the
+   * page itself with the tab's title. Null when neither is a sendable
+   * http/https URL.
+   */
+  function sharedLinkFromContext(info, tab) {
+    const linkUrl = info && typeof info.linkUrl === 'string' ? info.linkUrl.trim() : '';
+    if (linkUrl) {
+      return isSyncableUrl(linkUrl) ? { url: linkUrl, title: '' } : null;
+    }
+    const pageUrl =
+      (info && typeof info.pageUrl === 'string' && info.pageUrl.trim()) ||
+      (tab && typeof tab.url === 'string' && tab.url.trim()) ||
+      '';
+    if (!isSyncableUrl(pageUrl)) {
+      return null;
+    }
+    return { url: pageUrl, title: String((tab && tab.title) || '').trim() };
+  }
+
+  /**
+   * POST /shared-links body, or null when the send must not happen
+   * (no target, or a non-http/https URL the server would refuse).
+   */
+  function buildSendSharedLinkPayload(targetDeviceId, url, title) {
+    const target = String(targetDeviceId || '').trim();
+    const cleanUrl = typeof url === 'string' ? url.trim() : '';
+    if (!target || !isSyncableUrl(cleanUrl)) {
+      return null;
+    }
+    return {
+      target_device_id: target,
+      url: cleanUrl,
+      title: String(title || '').trim()
+    };
+  }
+
+  /** Normalize a shared link from the server (snake_case) or realtime. */
+  function normalizeSharedLink(raw) {
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+    const id = String(raw.id || '');
+    const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+    if (!id || !url) {
+      return null;
+    }
+    return {
+      id,
+      url,
+      title: String(raw.title || '').trim(),
+      senderDeviceId: String(raw.sender_device_id || raw.senderDeviceId || ''),
+      senderDeviceName:
+        String(raw.sender_device_name || raw.senderDeviceName || '').trim() || 'another device',
+      targetDeviceId: String(raw.target_device_id || raw.targetDeviceId || '')
+    };
+  }
+
+  /** Handled-link records are [{id, at}]; tolerate a bare id list too. */
+  function sharedLinkSeenIds(seen) {
+    const ids = new Set();
+    for (const entry of Array.isArray(seen) ? seen : []) {
+      const id = typeof entry === 'string' ? entry : entry && entry.id;
+      if (id) {
+        ids.add(String(id));
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * Record a handled link id, pruning entries older than the dedupe
+   * TTL and capping the list. Returns a new array; the input (which
+   * may be the stored value) is not mutated.
+   */
+  function rememberSharedLink(seen, linkId, nowMs) {
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    const kept = [];
+    for (const entry of Array.isArray(seen) ? seen : []) {
+      const id = typeof entry === 'string' ? entry : entry && entry.id;
+      const at = entry && typeof entry.at === 'number' ? entry.at : now;
+      if (!id || String(id) === String(linkId)) {
+        continue;
+      }
+      if (now - at > SHARED_LINK_SEEN_TTL_MS) {
+        continue;
+      }
+      kept.push({ id: String(id), at });
+    }
+    kept.push({ id: String(linkId), at: now });
+    return kept.slice(-SHARED_LINK_SEEN_MAX);
+  }
+
+  /**
+   * What the receiver does with one delivered link:
+   * - 'ignore': already handled (realtime + fetch delivered it twice),
+   *   malformed, or not an http/https URL — ack it away, never open or
+   *   notify. A poison link must not wedge the queue.
+   * - 'open': the user enabled auto-open for received links.
+   * - 'notify': default — a notification the user clicks to open.
+   */
+  function decideSharedLinkAction(link, options) {
+    const opts = options || {};
+    const normalized = normalizeSharedLink(link);
+    if (!normalized || !isSyncableUrl(normalized.url)) {
+      return 'ignore';
+    }
+    if (sharedLinkSeenIds(opts.seen).has(normalized.id)) {
+      return 'ignore';
+    }
+    return opts.autoOpen === true ? 'open' : 'notify';
+  }
+
+  /** Notification title/message for a received link. */
+  function sharedLinkNotification(link) {
+    const normalized = normalizeSharedLink(link) || { url: '', title: '', senderDeviceName: 'another device' };
+    return {
+      title: `Link from ${normalized.senderDeviceName}`,
+      message: normalized.title
+        ? `${normalized.title}\n${normalized.url}`
+        : normalized.url
+    };
+  }
+
   /** Normalize a server URL for comparison/storage: trim, no trailing slash. */
   function normalizeServerUrl(url) {
     return typeof url === 'string' ? url.trim().replace(/\/+$/, '') : '';
@@ -617,6 +805,16 @@
     isOpenableUrl,
     sanitizeFaviconUrl,
     mergeRemoteDevices,
+    SHARED_LINK_MENU_PREFIX,
+    sharedLinkTargets,
+    sharedLinkMenuItems,
+    sharedLinkTargetFromMenuId,
+    sharedLinkFromContext,
+    buildSendSharedLinkPayload,
+    normalizeSharedLink,
+    rememberSharedLink,
+    decideSharedLinkAction,
+    sharedLinkNotification,
     normalizeServerUrl,
     serverOriginPattern,
     hasServerHostPermission,
