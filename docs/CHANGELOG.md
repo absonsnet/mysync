@@ -7,6 +7,17 @@ Changelog.
 
 ## [Unreleased]
 
+- Popup tab search now shows its results: while searching, devices
+  with matches expand automatically (grouping by device is kept),
+  devices without matches are hidden, and every match is shown — the
+  "Max tabs per device" cap applies only outside a search. This
+  browser's own tabs join the results as a "This device" group
+  (clicking one switches to it), matching is multi-word across title
+  and URL, matched text is highlighted, an overall matching-tab count
+  is shown next to the per-device matched/total counts, and Esc
+  clears the search and restores the previous expanded/collapsed
+  state.
+
 - Send link to device: right-click a link or page and choose
   "Send to device" → one of your other paired devices, or use
   "Send this tab to device" in the popup. The link is queued on your
