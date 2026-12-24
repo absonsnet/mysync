@@ -5,6 +5,20 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
+## [Unreleased]
+
+- Server account dedupe: same-URL copies in different folders or under
+  different titles are now actionable instead of report-only. Each URL
+  lists its copies with full folder path and title; pick the copy to
+  keep per group (first copy by default, or keep all), with a bulk
+  "keep first copy of every group" control. Applying removes the
+  non-kept copies plus folders left empty (root folders never), through
+  the same downloadable backup JSON, tombstones, and >50%-of-tree
+  checkbox + typed REMOVE confirmation as exact-duplicate dedupe. The
+  two sections apply separately, and keep choices are validated
+  server-side against the current tree, so stale or forged choices
+  remove nothing.
+
 ## [Extension 1.4.1] — 2026-12-23
 
 - Tombstoned bookmark copies are now always removed locally: they are

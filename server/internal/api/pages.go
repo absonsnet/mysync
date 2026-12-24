@@ -13,8 +13,9 @@ import (
 // who opens the server URL in a browser (a new user verifying the address,
 // a store reviewer, the operator) lands somewhere branded and explanatory
 // instead of a bare 404. Everything is inline — no external assets, no CDN,
-// no trackers — matching the project's privacy stance. The only script is
-// the copy button on the sign-in page, and the page works without it.
+// no trackers — matching the project's privacy stance. The only scripts are
+// the copy button on the sign-in page and the dedupe page's bulk
+// keep-first button, and both pages work without them.
 
 // The real MySync icon (blue folder, white sync arrows), embedded from
 // the same PNG the extension ships — keep server/internal/api/icon-128.png
@@ -69,6 +70,8 @@ h2{font-size:1.08rem;margin:1.6rem 0 .55rem}
 .alert.ok{background:var(--bg);color:var(--text)}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86rem;word-break:break-all}
 .signout{margin-top:1.8rem}
+.choice{display:block;padding:.3rem 0 .3rem 1.5rem;text-indent:-1.5rem;cursor:pointer}
+.choice input{margin:0 .45rem 0 .1rem}
 `
 
 func writePage(w http.ResponseWriter, status int, title, body string) {

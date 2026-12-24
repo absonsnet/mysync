@@ -28,17 +28,24 @@ import (
 // same parent, same normalised URL, same title for bookmarks; identical-
 // title folders under the same parent whose whole subtree content hashes
 // match, merged recursively (the duplicate folder and everything in it
-// goes). Tier B (report only): the same normalised URL surviving in
-// different folders or under different titles — plausibly intentional,
-// so a human decides in the browser, never here.
+// goes). Tier B: the same normalised URL surviving in different folders
+// or under different titles — plausibly intentional, so nothing is
+// removed automatically: the preview lists every copy with its folder
+// path and the user picks, per URL, which copy to keep (or keeps them
+// all). The two tiers are separate forms/applies, so confirming exact
+// duplicates can never silently remove a cross-folder copy.
 //
-// Safety rails: root nodes (no parent) are never removed or merged; the
-// survivor of a group is the lowest-position copy; a plan that would
-// remove more than half the tree (the signature of repeated past
-// duplication, e.g. union merges) requires extra explicit confirmation
-// in the UI and is rejected server-side without it; every removal is
-// tombstoned so stale clients cannot resurrect it, and backed up as JSON
-// in dedupe_runs because the extension trash never sees server removals.
+// Safety rails: root folders (no parent) are never removed or merged;
+// the Tier A survivor of a group is the lowest-position copy; a plan
+// that would remove more than half the tree (the signature of repeated
+// past duplication, e.g. union merges) requires extra explicit
+// confirmation in the UI and is rejected server-side without it; every
+// removal is tombstoned so stale clients cannot resurrect it, and
+// backed up as JSON in dedupe_runs because the extension trash never
+// sees server removals. Cross-folder apply recomputes the Tier B groups
+// from the current tree and only ever removes a node that is still in
+// one of those groups and is not the copy the user chose to keep, so
+// stale or forged keep ids cannot remove anything else.
 
 // dedupeGroup is one Tier A duplicate set: one survivor, the rest removed.
 type dedupeGroup struct {
@@ -57,8 +64,13 @@ type tierBGroup struct {
 }
 
 type tierBNode struct {
+	ID          string
 	Title       string
 	ParentTitle string
+	// FolderPath is the full ancestor folder path, root first, joined
+	// with " / " ("(top level)" for a parentless bookmark).
+	FolderPath string
+	Position   int
 }
 
 type dedupePlan struct {
@@ -134,6 +146,32 @@ func planDedupe(nodes []models.BookmarkNode) *dedupePlan {
 			return "(untitled folder)"
 		}
 		return "(top level)"
+	}
+	// folderPath walks ancestors root-first. Cycle-guarded like the
+	// subtree hash: corrupt rows must never hang the preview.
+	folderPath := func(n models.BookmarkNode) string {
+		var parts []string
+		seen := map[string]bool{n.ID: true}
+		for parentID := nodeParent(n); parentID != ""; {
+			parent, ok := byID[parentID]
+			if !ok || seen[parent.ID] {
+				break
+			}
+			seen[parent.ID] = true
+			title := parent.Title
+			if strings.TrimSpace(title) == "" {
+				title = "(untitled folder)"
+			}
+			parts = append(parts, title)
+			parentID = nodeParent(parent)
+		}
+		if len(parts) == 0 {
+			return "(top level)"
+		}
+		for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+			parts[i], parts[j] = parts[j], parts[i]
+		}
+		return strings.Join(parts, " / ")
 	}
 
 	// Passes repeat to a fixpoint: removing duplicate bookmarks inside
@@ -309,13 +347,160 @@ func planDedupe(nodes []models.BookmarkNode) *dedupePlan {
 		}
 		tb := tierBGroup{URL: u}
 		for _, n := range group {
-			tb.Nodes = append(tb.Nodes, tierBNode{Title: n.Title, ParentTitle: parentTitle(n)})
+			tb.Nodes = append(tb.Nodes, tierBNode{
+				ID: n.ID, Title: n.Title, ParentTitle: parentTitle(n),
+				FolderPath: folderPath(n), Position: n.Position,
+			})
 		}
+		// Deterministic copy order (folder path, then position) so the
+		// "first copy" default and the bulk keep-first control mean the
+		// same thing in the preview and at apply time, whatever order
+		// the rows were loaded in.
+		sort.SliceStable(tb.Nodes, func(i, j int) bool {
+			a, b := tb.Nodes[i], tb.Nodes[j]
+			if a.FolderPath != b.FolderPath {
+				return a.FolderPath < b.FolderPath
+			}
+			if a.Position != b.Position {
+				return a.Position < b.Position
+			}
+			if a.Title != b.Title {
+				return a.Title < b.Title
+			}
+			return a.ID < b.ID
+		})
 		plan.TierB = append(plan.TierB, tb)
 	}
 
 	plan.NeedsExtraConfirm = plan.TotalNodes > 0 && len(plan.RemovedNodes)*2 > plan.TotalNodes
 	return plan
+}
+
+// keepAllSelection is the per-group choice that removes nothing.
+const keepAllSelection = "all"
+
+// crossFolderPlan is what a cross-folder apply would remove: the
+// non-kept Tier B copies, plus folders left empty by that removal.
+type crossFolderPlan struct {
+	RemovedNodes      []models.BookmarkNode
+	RemovedIDs        map[string]bool
+	Bookmarks         int // non-kept copies removed
+	EmptyFolders      int // folders cleaned up because the removal emptied them
+	NeedsExtraConfirm bool
+}
+
+// defaultCrossSelections is keep-first for the first cap groups — the
+// preview's radio defaults and what the bulk keep-first control selects.
+func defaultCrossSelections(plan *dedupePlan, cap int) map[int]string {
+	selections := map[int]string{}
+	for i, g := range plan.TierB {
+		if i >= cap {
+			break
+		}
+		if len(g.Nodes) > 0 {
+			selections[i] = g.Nodes[0].ID
+		}
+	}
+	return selections
+}
+
+// planCrossFolderRemoval validates submitted keep choices against the
+// Tier B groups recomputed from the current tree. selections maps group
+// index -> kept node id, or keepAllSelection. A group with no selection,
+// a keep-all selection, an out-of-range index, or a keep id that is not
+// one of that group's current copies removes nothing for that group —
+// stale or forged ids are ignored, never trusted. Only non-kept copies
+// of a validated group are removed, plus non-root folders that the
+// removal leaves empty (cascading up; folders that were already empty,
+// or still hold anything, are left alone).
+func planCrossFolderRemoval(nodes []models.BookmarkNode, plan *dedupePlan, selections map[int]string) *crossFolderPlan {
+	out := &crossFolderPlan{RemovedIDs: map[string]bool{}}
+	byID := make(map[string]models.BookmarkNode, len(nodes))
+	children := map[string][]string{}
+	for _, n := range nodes {
+		byID[n.ID] = n
+		children[nodeParent(n)] = append(children[nodeParent(n)], n.ID)
+	}
+
+	// Ancestors of removed copies: the only folders eligible for empty
+	// cleanup, so pre-existing empty folders elsewhere survive.
+	emptiedBy := map[string]bool{}
+	for i, g := range plan.TierB {
+		keep, ok := selections[i]
+		if !ok || keep == keepAllSelection {
+			continue
+		}
+		valid := false
+		for _, n := range g.Nodes {
+			if n.ID == keep {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+		for _, n := range g.Nodes {
+			if n.ID == keep || out.RemovedIDs[n.ID] {
+				continue
+			}
+			node, ok := byID[n.ID]
+			if !ok {
+				continue
+			}
+			out.RemovedIDs[n.ID] = true
+			out.RemovedNodes = append(out.RemovedNodes, node)
+			out.Bookmarks++
+			seen := map[string]bool{n.ID: true}
+			for parentID := nodeParent(node); parentID != "" && !seen[parentID]; {
+				seen[parentID] = true
+				emptiedBy[parentID] = true
+				parent, ok := byID[parentID]
+				if !ok {
+					break
+				}
+				parentID = nodeParent(parent)
+			}
+		}
+	}
+
+	// Empty-folder cleanup to a fixpoint: removing an emptied subfolder
+	// can empty its parent. Root folders (no parent) are never removed.
+	for {
+		var emptied []models.BookmarkNode
+		for _, n := range nodes {
+			if out.RemovedIDs[n.ID] || !emptiedBy[n.ID] {
+				continue
+			}
+			if nodeURL(n) != "" || nodeParent(n) == "" {
+				continue
+			}
+			stillHasChild := false
+			for _, kidID := range children[n.ID] {
+				if !out.RemovedIDs[kidID] {
+					stillHasChild = true
+					break
+				}
+			}
+			if !stillHasChild {
+				emptied = append(emptied, n)
+			}
+		}
+		if len(emptied) == 0 {
+			break
+		}
+		// Deterministic order in the backup: by id within each cascade
+		// level (deepest levels are found first).
+		sort.Slice(emptied, func(i, j int) bool { return emptied[i].ID < emptied[j].ID })
+		for _, n := range emptied {
+			out.RemovedIDs[n.ID] = true
+			out.RemovedNodes = append(out.RemovedNodes, n)
+			out.EmptyFolders++
+		}
+	}
+
+	out.NeedsExtraConfirm = len(nodes) > 0 && len(out.RemovedNodes)*2 > len(nodes)
+	return out
 }
 
 // rowQuerier is satisfied by *sql.Tx and the router's DB wrapper.
@@ -401,18 +586,28 @@ func (r *Router) dedupePreviewPage(w http.ResponseWriter, req *http.Request) {
 	}
 	plan := planDedupe(nodes)
 	writeWidePage(w, http.StatusOK, "MySync — remove duplicate bookmarks",
-		r.dedupePreviewBody(plan, version, sessionCSRFToken(sessionToken), req.URL.Query().Get("msg")))
+		r.dedupePreviewBody(plan, nodes, version, sessionCSRFToken(sessionToken), req.URL.Query().Get("msg"), nil))
 }
 
-func (r *Router) dedupePreviewBody(plan *dedupePlan, version int64, csrf, msg string) string {
+// crossPreviewState carries a rejected cross-folder submit back into the
+// preview: the user's keep choices stay selected, and the extra
+// confirmation fields are shown even if the default choices alone would
+// not have needed them.
+type crossPreviewState struct {
+	selections   map[int]string
+	forceConfirm bool
+}
+
+func (r *Router) dedupePreviewBody(plan *dedupePlan, nodes []models.BookmarkNode, version int64, csrf, msg string, cross *crossPreviewState) string {
 	var b strings.Builder
 	b.WriteString(`<h1>Remove duplicate bookmarks</h1>`)
 	b.WriteString(noticeHTML(msg))
 	after := plan.TotalNodes - len(plan.RemovedNodes)
 	fmt.Fprintf(&b, `<p class="tagline">Your synced tree has %d nodes. `+
 		`Exact duplicates that can be removed safely: <strong>%d</strong>. `+
-		`After dedupe: <strong>%d nodes</strong>. `+
-		`Possible duplicates kept for your review: <strong>%d</strong> URLs.</p>`,
+		`After removing those: <strong>%d nodes</strong>. `+
+		`Same URL in different folders or under different titles: `+
+		`<strong>%d</strong> URLs — choose which copy to keep below.</p>`,
 		plan.TotalNodes, len(plan.RemovedNodes), after, len(plan.TierB))
 
 	if plan.NeedsExtraConfirm {
@@ -421,7 +616,7 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, version int64, csrf, msg st
 			`what repeated duplication over time looks like — the same bookmarks `+
 			`copied again and again — but check the sample groups below first. `+
 			`If they look like your real bookmarks repeated, confirm explicitly `+
-			`at the bottom to proceed. A downloadable backup of everything `+
+			`in the exact-duplicates section to proceed. A downloadable backup of everything `+
 			`removed is saved either way.</div>`,
 			len(plan.RemovedNodes), plan.TotalNodes, after)
 	}
@@ -449,25 +644,6 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, version int64, csrf, msg st
 		b.WriteString(`</div></div>`)
 	}
 
-	b.WriteString(`<h2>Kept — same URL, different folder or title</h2>`)
-	b.WriteString(`<p class="note">These may be intentional, so dedupe never removes them. ` +
-		`Tidy them in your browser if you want them gone.</p>`)
-	if len(plan.TierB) == 0 {
-		b.WriteString(`<p class="note">None found.</p>`)
-	}
-	for i, g := range plan.TierB {
-		if i >= dedupeListCap {
-			fmt.Fprintf(&b, `<p class="note">…and %d more URLs.</p>`, len(plan.TierB)-dedupeListCap)
-			break
-		}
-		fmt.Fprintf(&b, `<div class="row"><div><span class="mono">%s</span>`, html.EscapeString(g.URL))
-		for _, n := range g.Nodes {
-			fmt.Fprintf(&b, `<br><span class="note">%s — in %s</span>`,
-				html.EscapeString(displayTitle(n.Title)), html.EscapeString(n.ParentTitle))
-		}
-		b.WriteString(`</div></div>`)
-	}
-
 	if len(plan.RemovedNodes) > 0 {
 		fmt.Fprintf(&b, `<form method="post" action="/account/dedupe/apply" class="actions">`+
 			`<input type="hidden" name="csrf" value="%s">`+
@@ -483,12 +659,124 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, version int64, csrf, msg st
 				len(plan.RemovedNodes), plan.TotalNodes, after)
 		}
 		fmt.Fprintf(&b, `<button class="btn" type="submit">Remove %d exact duplicates</button></form>`+
-			`<p class="note">A backup of everything removed is saved on this server `+
-			`and downloadable from your account page. Your browsers will drop the `+
-			`duplicates on their next sync.</p>`, len(plan.RemovedNodes))
+			`<p class="note">This removes exact duplicates only — it never touches `+
+			`the same-URL copies below. A backup of everything removed is saved on `+
+			`this server and downloadable from your account page. Your browsers `+
+			`will drop the duplicates on their next sync.</p>`, len(plan.RemovedNodes))
+	}
+
+	b.WriteString(`<h2>Kept — same URL, different folder or title</h2>`)
+	if len(plan.TierB) == 0 {
+		b.WriteString(`<p class="note">None found.</p>`)
+	} else {
+		b.WriteString(`<p class="note">These may be intentional, so nothing here is ` +
+			`removed unless you apply this section. For each URL, choose the copy ` +
+			`to keep — the first copy is selected by default — or keep them all. ` +
+			`Folders left empty by a removal are removed too (root folders never are).</p>`)
+		if len(plan.RemovedNodes) > 0 {
+			b.WriteString(`<p class="note">Tip: remove the exact duplicates above ` +
+				`first, then review this list again — it shows the copies that ` +
+				`would remain after that.</p>`)
+		}
+		defaultPlan := planCrossFolderRemoval(nodes, plan, defaultCrossSelections(plan, dedupeListCap))
+		shownSelections := defaultCrossSelections(plan, dedupeListCap)
+		forceConfirm := false
+		if cross != nil {
+			for i, sel := range cross.selections {
+				shownSelections[i] = sel
+			}
+			forceConfirm = cross.forceConfirm
+		}
+		shownPlan := planCrossFolderRemoval(nodes, plan, shownSelections)
+		fmt.Fprintf(&b, `<p class="note">Keeping the first copy of every group `+
+			`shown would remove <strong>%d %s</strong> and %d %s left `+
+			`empty, out of %d nodes.</p>`,
+			defaultPlan.Bookmarks, plural(defaultPlan.Bookmarks, "copy", "copies"),
+			defaultPlan.EmptyFolders, plural(defaultPlan.EmptyFolders, "folder", "folders"),
+			plan.TotalNodes)
+		if defaultPlan.NeedsExtraConfirm || shownPlan.NeedsExtraConfirm || forceConfirm {
+			b.WriteString(`<div class="alert">Removing the copies you do not keep ` +
+				`here can remove more than half of your bookmark tree. Check the ` +
+				`groups below, then confirm explicitly at the end of this section. ` +
+				`A downloadable backup of everything removed is saved either way.</div>`)
+		}
+		fmt.Fprintf(&b, `<form method="post" action="/account/dedupe/cross-folder/apply">`+
+			`<input type="hidden" name="csrf" value="%s">`+
+			`<input type="hidden" name="version" value="%d">`+
+			`<div class="actions"><button class="btn secondary" type="button" `+
+			`id="keep-first-all">Keep first copy of every group</button></div>`,
+			html.EscapeString(csrf), version)
+		for i, g := range plan.TierB {
+			if i >= dedupeListCap {
+				fmt.Fprintf(&b, `<p class="note">…and %d more URLs. Apply, then `+
+					`review again to choose for the rest — groups not shown here `+
+					`are not changed.</p>`, len(plan.TierB)-dedupeListCap)
+				break
+			}
+			selected, hasSelection := "", false
+			if cross != nil {
+				selected, hasSelection = cross.selections[i]
+			}
+			fmt.Fprintf(&b, `<div class="row"><div><span class="mono">%s</span>`,
+				html.EscapeString(g.URL))
+			for j, n := range g.Nodes {
+				checked := ""
+				if hasSelection {
+					if selected == n.ID {
+						checked = " checked"
+					}
+				} else if j == 0 {
+					checked = " checked"
+				}
+				first := ""
+				if j == 0 {
+					first = ` data-keep-first="1"`
+				}
+				fmt.Fprintf(&b, `<label class="choice"><input type="radio" `+
+					`name="keep_%d" value="keep:%s"%s%s> Keep <strong>%s</strong> `+
+					`<span class="note">in %s</span></label>`,
+					i, html.EscapeString(n.ID), first, checked,
+					html.EscapeString(displayTitle(n.Title)),
+					html.EscapeString(n.FolderPath))
+			}
+			keepAllChecked := ""
+			if hasSelection && selected == keepAllSelection {
+				keepAllChecked = " checked"
+			}
+			fmt.Fprintf(&b, `<label class="choice"><input type="radio" `+
+				`name="keep_%d" value="%s"%s> Keep all copies</label>`,
+				i, keepAllSelection, keepAllChecked)
+			b.WriteString(`</div></div>`)
+		}
+		if defaultPlan.NeedsExtraConfirm || shownPlan.NeedsExtraConfirm || forceConfirm {
+			b.WriteString(`<label class="field"><input type="checkbox" ` +
+				`name="confirm_massive" value="yes" required> ` +
+				`I checked the groups above and want to remove the copies I did ` +
+				`not keep, plus any folders left empty — more than half of my ` +
+				`tree with the choices shown.</label>` +
+				`<label class="field">Type REMOVE to confirm` +
+				`<input type="text" name="confirm_text" autocomplete="off" required ` +
+				`placeholder="REMOVE"></label>`)
+		}
+		b.WriteString(`<div class="actions"><button class="btn" type="submit">` +
+			`Remove copies I did not keep</button></div></form>` +
+			`<p class="note">A backup of everything removed is saved on this ` +
+			`server and downloadable from your account page. Your browsers will ` +
+			`drop the removed copies on their next sync.</p>` +
+			`<script>document.getElementById('keep-first-all')` +
+			`.addEventListener('click',function(){` +
+			`document.querySelectorAll('input[data-keep-first]')` +
+			`.forEach(function(r){r.checked=true;});});</script>`)
 	}
 	b.WriteString(`<div class="footer"><a href="/account">Back to your account</a> · MySync by ABSONS Technologies</div>`)
 	return b.String()
+}
+
+func plural(n int, singular, pluralForm string) string {
+	if n == 1 {
+		return singular
+	}
+	return pluralForm
 }
 
 func displayTitle(title string) string {
@@ -498,134 +786,239 @@ func displayTitle(title string) string {
 	return title
 }
 
-// dedupeApply handles POST /account/dedupe/apply. The plan is recomputed
-// inside the transaction and the tree version must match the preview the
-// user confirmed, so what is applied is exactly what was shown.
-func (r *Router) dedupeApply(w http.ResponseWriter, req *http.Request) {
+// dedupeApplyContext is the shared start of both dedupe applies:
+// session, CSRF, preview-version check, and the current tree loaded
+// inside the transaction the removal will commit in. handled=true means
+// a response (redirect or error) has already been written.
+type dedupeApplyContext struct {
+	userID       string
+	sessionToken string
+	tx           *sql.Tx
+	version      int64
+	nodes        []models.BookmarkNode
+	plan         *dedupePlan
+}
+
+func (r *Router) beginDedupeApply(w http.ResponseWriter, req *http.Request, label string) (*dedupeApplyContext, bool) {
 	userID, sessionToken, ok := r.requireWebSession(w, req)
 	if !ok {
-		return
+		return nil, true
 	}
 	if !checkSessionCSRF(req, sessionToken) {
 		writePage(w, http.StatusForbidden, "MySync — forbidden", errorBody("Your session form expired. Go back and try again."))
-		return
+		return nil, true
 	}
 	previewVersion, err := strconv.ParseInt(req.FormValue("version"), 10, 64)
 	if err != nil {
 		http.Redirect(w, req, "/account/dedupe?msg=changed", http.StatusSeeOther)
-		return
+		return nil, true
 	}
-
 	tx, err := r.db.Begin()
 	if err != nil {
-		log.Printf("dedupe apply: begin: %v", err)
+		log.Printf("%s: begin: %v", label, err)
 		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong. Nothing was changed."))
-		return
+		return nil, true
 	}
-	defer tx.Rollback()
-
 	version, err := r.loadBookmarkVersion(tx, userID)
 	if err != nil {
-		log.Printf("dedupe apply: version: %v", err)
+		tx.Rollback()
+		log.Printf("%s: version: %v", label, err)
 		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong. Nothing was changed."))
-		return
+		return nil, true
 	}
 	if version != previewVersion {
+		tx.Rollback()
 		// The tree moved since the preview; make the user re-confirm
 		// against what would actually be removed now.
 		http.Redirect(w, req, "/account/dedupe?msg=changed", http.StatusSeeOther)
-		return
+		return nil, true
 	}
 	nodes, err := r.loadBookmarkNodes(tx, userID)
 	if err != nil {
-		log.Printf("dedupe apply: nodes: %v", err)
+		tx.Rollback()
+		log.Printf("%s: nodes: %v", label, err)
 		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong. Nothing was changed."))
-		return
+		return nil, true
 	}
-	plan := planDedupe(nodes)
-	if len(plan.RemovedNodes) == 0 {
-		http.Redirect(w, req, "/account?msg=dedupe-none", http.StatusSeeOther)
-		return
-	}
-	if plan.NeedsExtraConfirm &&
-		(req.FormValue("confirm_massive") != "yes" ||
-			strings.TrimSpace(req.FormValue("confirm_text")) != "REMOVE") {
-		// Removing most of the tree needs the explicit checkbox + typed
-		// confirmation from the preview; a plain or crafted submit is
-		// rejected and nothing changes.
-		writeWidePage(w, http.StatusUnprocessableEntity, "MySync — confirmation needed",
-			r.dedupePreviewBody(plan, version, sessionCSRFToken(sessionToken), "confirm-needed"))
-		return
-	}
+	return &dedupeApplyContext{
+		userID: userID, sessionToken: sessionToken, tx: tx,
+		version: version, nodes: nodes, plan: planDedupe(nodes),
+	}, false
+}
 
-	newVersion := version + 1
+func dedupeExtraConfirmed(req *http.Request) bool {
+	return req.FormValue("confirm_massive") == "yes" &&
+		strings.TrimSpace(req.FormValue("confirm_text")) == "REMOVE"
+}
+
+// commitDedupeRemoval is the shared tail of both applies: backup JSON
+// in dedupe_runs, delete + tombstone every removed node, bump the tree
+// version, commit, and notify browsers — all in the apply transaction,
+// so a failure anywhere changes nothing. kind is recorded in the backup
+// ("exact" or "cross-folder"). Returns false after writing an error.
+func (r *Router) commitDedupeRemoval(w http.ResponseWriter, ctx *dedupeApplyContext, label, kind string, removed []models.BookmarkNode) bool {
+	tx := ctx.tx
+	newVersion := ctx.version + 1
 	runID := uuid.New().String()
 	backup, err := json.Marshal(map[string]any{
 		"run_id":              runID,
+		"kind":                kind,
 		"created_at":          time.Now().UTC().Format(time.RFC3339),
-		"tree_version_before": version,
+		"tree_version_before": ctx.version,
 		"tree_version_after":  newVersion,
-		"removed_count":       len(plan.RemovedNodes),
-		"removed":             plan.RemovedNodes,
+		"removed_count":       len(removed),
+		"removed":             removed,
 	})
 	if err != nil {
-		log.Printf("dedupe apply: backup marshal: %v", err)
+		log.Printf("%s: backup marshal: %v", label, err)
 		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong. Nothing was changed."))
-		return
+		return false
+	}
+	fail := func(step string, err error) bool {
+		log.Printf("%s: %s: %v", label, step, err)
+		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong. Nothing was changed."))
+		return false
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO dedupe_runs (id, user_id, created_at, removed_count, tree_version, backup_json)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
-		runID, userID, time.Now(), len(plan.RemovedNodes), newVersion, string(backup),
+		runID, ctx.userID, time.Now(), len(removed), newVersion, string(backup),
 	); err != nil {
-		log.Printf("dedupe apply: insert run: %v", err)
-		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong. Nothing was changed."))
-		return
+		return fail("insert run", err)
 	}
-	for _, n := range plan.RemovedNodes {
+	for _, n := range removed {
 		if _, err := tx.Exec(
-			`DELETE FROM bookmark_nodes WHERE user_id = ? AND id = ?`, userID, n.ID,
+			`DELETE FROM bookmark_nodes WHERE user_id = ? AND id = ?`, ctx.userID, n.ID,
 		); err != nil {
-			log.Printf("dedupe apply: delete node: %v", err)
-			writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong. Nothing was changed."))
-			return
+			return fail("delete node", err)
 		}
 		if _, err := tx.Exec(
 			`INSERT OR IGNORE INTO bookmark_tombstones (user_id, node_id, tree_version, created_at)
 			 VALUES (?, ?, ?, ?)`,
-			userID, n.ID, newVersion, time.Now(),
+			ctx.userID, n.ID, newVersion, time.Now(),
 		); err != nil {
-			log.Printf("dedupe apply: tombstone: %v", err)
-			writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong. Nothing was changed."))
-			return
+			return fail("tombstone", err)
 		}
 	}
 	if _, err := tx.Exec(
-		`INSERT OR IGNORE INTO bookmark_state (user_id, version) VALUES (?, 0)`, userID,
+		`INSERT OR IGNORE INTO bookmark_state (user_id, version) VALUES (?, 0)`, ctx.userID,
 	); err != nil {
-		log.Printf("dedupe apply: seed state: %v", err)
-		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong. Nothing was changed."))
-		return
+		return fail("seed state", err)
 	}
 	if _, err := tx.Exec(
 		`UPDATE bookmark_state SET version = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
-		newVersion, userID,
+		newVersion, ctx.userID,
 	); err != nil {
-		log.Printf("dedupe apply: bump version: %v", err)
-		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong. Nothing was changed."))
-		return
+		return fail("bump version", err)
 	}
 	if err := tx.Commit(); err != nil {
-		log.Printf("dedupe apply: commit: %v", err)
-		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong. Nothing was changed."))
-		return
+		return fail("commit", err)
 	}
-
 	// Browsers pull on this instead of waiting for their poll; the
 	// tombstones in the GET response tell them which local copies to drop.
-	r.notifyUser(userID, fmt.Sprintf(
+	r.notifyUser(ctx.userID, fmt.Sprintf(
 		`{"type":"bookmark_change","device_id":"account-page","version":%d}`, newVersion))
+	return true
+}
+
+// dedupeApply handles POST /account/dedupe/apply (exact duplicates).
+// The plan is recomputed inside the transaction and the tree version
+// must match the preview the user confirmed, so what is applied is
+// exactly what was shown.
+func (r *Router) dedupeApply(w http.ResponseWriter, req *http.Request) {
+	ctx, handled := r.beginDedupeApply(w, req, "dedupe apply")
+	if handled {
+		return
+	}
+	defer ctx.tx.Rollback()
+	plan := ctx.plan
+	if len(plan.RemovedNodes) == 0 {
+		http.Redirect(w, req, "/account?msg=dedupe-none", http.StatusSeeOther)
+		return
+	}
+	if plan.NeedsExtraConfirm && !dedupeExtraConfirmed(req) {
+		// Removing most of the tree needs the explicit checkbox + typed
+		// confirmation from the preview; a plain or crafted submit is
+		// rejected and nothing changes.
+		writeWidePage(w, http.StatusUnprocessableEntity, "MySync — confirmation needed",
+			r.dedupePreviewBody(plan, ctx.nodes, ctx.version, sessionCSRFToken(ctx.sessionToken), "confirm-needed", nil))
+		return
+	}
+	if !r.commitDedupeRemoval(w, ctx, "dedupe apply", "exact", plan.RemovedNodes) {
+		return
+	}
 	http.Redirect(w, req, "/account?msg=dedupe-done", http.StatusSeeOther)
+}
+
+// parseCrossSelections reads keep_<group> radio values from the form:
+// "keep:<node id>" or keepAllSelection. Anything else — a missing or
+// duplicated field, an unparseable group index, an unknown value — is
+// dropped here or ignored by planCrossFolderRemoval's validation
+// against the recomputed groups, so it can never remove a node.
+func parseCrossSelections(req *http.Request) map[int]string {
+	selections := map[int]string{}
+	if err := req.ParseForm(); err != nil {
+		return selections
+	}
+	for name, values := range req.Form {
+		if !strings.HasPrefix(name, "keep_") || len(values) != 1 {
+			continue
+		}
+		idx, err := strconv.Atoi(strings.TrimPrefix(name, "keep_"))
+		if err != nil || idx < 0 {
+			continue
+		}
+		switch {
+		case values[0] == keepAllSelection:
+			selections[idx] = keepAllSelection
+		case strings.HasPrefix(values[0], "keep:"):
+			selections[idx] = strings.TrimPrefix(values[0], "keep:")
+		}
+	}
+	return selections
+}
+
+// limitCrossSelections drops choices for groups beyond the preview cap:
+// groups the user was not shown are never changed by an apply, however
+// the submit was crafted.
+func limitCrossSelections(selections map[int]string, cap int) map[int]string {
+	for idx := range selections {
+		if idx >= cap {
+			delete(selections, idx)
+		}
+	}
+	return selections
+}
+
+// crossFolderDedupeApply handles POST /account/dedupe/cross-folder/apply
+// (same-URL copies in different folders or under different titles). The
+// Tier B groups are recomputed inside the transaction and submitted
+// keep ids are validated against them; only validated non-kept copies
+// (and folders they leave empty) are removed, through the same backup /
+// tombstone / extra-confirm machinery as exact dedupe.
+func (r *Router) crossFolderDedupeApply(w http.ResponseWriter, req *http.Request) {
+	ctx, handled := r.beginDedupeApply(w, req, "cross-folder dedupe apply")
+	if handled {
+		return
+	}
+	defer ctx.tx.Rollback()
+	selections := limitCrossSelections(parseCrossSelections(req), dedupeListCap)
+	cross := planCrossFolderRemoval(ctx.nodes, ctx.plan, selections)
+	if len(cross.RemovedNodes) == 0 {
+		http.Redirect(w, req, "/account?msg=cross-dedupe-none", http.StatusSeeOther)
+		return
+	}
+	if cross.NeedsExtraConfirm && !dedupeExtraConfirmed(req) {
+		writeWidePage(w, http.StatusUnprocessableEntity, "MySync — confirmation needed",
+			r.dedupePreviewBody(ctx.plan, ctx.nodes, ctx.version,
+				sessionCSRFToken(ctx.sessionToken), "cross-confirm-needed",
+				&crossPreviewState{selections: selections, forceConfirm: true}))
+		return
+	}
+	if !r.commitDedupeRemoval(w, ctx, "cross-folder dedupe apply", "cross-folder", cross.RemovedNodes) {
+		return
+	}
+	http.Redirect(w, req, "/account?msg=cross-dedupe-done", http.StatusSeeOther)
 }
 
 type dedupeRunSummary struct {
