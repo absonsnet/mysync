@@ -16,6 +16,11 @@ TRUST_PROXY=true
 DOMAIN=mysync.example.com
 ```
 
+`DOMAIN` is required if you enable SMTP: emailed sign-in links are
+built from it, and without it credential email fails closed (`503`)
+rather than trusting the request `Host` header. Sync, pairing codes
+and invite tokens keep working either way.
+
 The MySync container/binary must listen on `127.0.0.1:8787` only
 (`docker-compose.yml` does this by default), so the plaintext port is
 never reachable from the network.

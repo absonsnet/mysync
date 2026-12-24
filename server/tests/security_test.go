@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -592,5 +593,77 @@ func TestPlaceholderSMTPFailsClosed(t *testing.T) {
 	}
 	if strings.Contains(string(body), `"token"`) {
 		t.Fatalf("placeholder SMTP: token must not be returned: %s", body)
+	}
+}
+
+// SMTP configured but DOMAIN unset: credential email fails closed rather
+// than building the sign-in link from the (poisonable) request Host
+// header. Both the device magic-link and the web sign-in refuse, and no
+// token is returned.
+func TestSMTPWithoutDomainFailsClosed(t *testing.T) {
+	server := setupTestServerWith(t, func(c *config.Config) {
+		c.SMTPHost = "smtp.example.com"
+		c.SMTPUsername = "relay@example.com"
+		c.SMTPPassword = "real-password"
+		c.Domain = ""
+	})
+	defer server.Close()
+	defer server.DB.Close()
+
+	// Poisoned Host header: the refusal must not depend on it, and no
+	// link may be built from it.
+	payload, _ := json.Marshal(models.MagicLinkRequest{Email: "someone@example.com"})
+	req, _ := http.NewRequest("POST", server.URL+"/auth/magic-link", bytes.NewBuffer(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Host = "evil.example"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("magic-link POST: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	st := resp.StatusCode
+	if st != http.StatusServiceUnavailable {
+		t.Fatalf("magic-link SMTP without DOMAIN: expected 503, got %d %s", st, body)
+	}
+	if strings.Contains(string(body), `"token"`) {
+		t.Fatalf("magic-link SMTP without DOMAIN: token must not be returned: %s", body)
+	}
+
+	// Login page shows the not-configured notice instead of the form.
+	status, header, page := doReq(t, "GET", server.URL+"/login", nil)
+	if status != http.StatusOK || !strings.Contains(page, "not configured") {
+		t.Fatalf("login page SMTP without DOMAIN: %d %.300q", status, page)
+	}
+	// And a direct POST (with valid CSRF) is refused, not emailed.
+	csrfCookie := cookieNamed(header, "mysync_csrf")
+	if csrfCookie == nil {
+		t.Fatal("login page set no csrf cookie")
+	}
+	status, _, page = doReq(t, "POST", server.URL+"/login",
+		url.Values{"csrf": {csrfCookie.Value}, "email": {"someone@example.com"}},
+		csrfCookie)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("web login SMTP without DOMAIN: expected 503, got %d %.300q", status, page)
+	}
+}
+
+// DEV_MODE is unaffected: it signs in directly and never sends email, so
+// SMTP-without-DOMAIN must not block the local shortcut.
+func TestDevModeUnaffectedByMissingDomain(t *testing.T) {
+	server := setupTestServerWith(t, func(c *config.Config) {
+		c.DevMode = true
+		c.SMTPHost = "smtp.example.com"
+		c.SMTPUsername = "relay@example.com"
+		c.SMTPPassword = "real-password"
+		c.Domain = ""
+	})
+	defer server.Close()
+	defer server.DB.Close()
+
+	st, body, _ := postJSON(t, server.URL+"/auth/magic-link",
+		models.MagicLinkRequest{Email: "dev@example.com"}, nil)
+	if st != http.StatusOK {
+		t.Fatalf("dev magic-link without DOMAIN: expected 200, got %d %s", st, body)
 	}
 }

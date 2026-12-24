@@ -87,6 +87,17 @@ func (r *Router) createMagicLink(w http.ResponseWriter, req *http.Request) {
 			http.StatusServiceUnavailable)
 		return
 	}
+	// Fail closed without DOMAIN too: the emailed link is built from
+	// DOMAIN, and falling back to the request Host header would let an
+	// attacker poison it. Checked before minting so no orphan token is
+	// left behind.
+	if !r.config.CredentialEmailConfigured() {
+		log.Printf("magic-link refused: SMTP enabled but DOMAIN unset")
+		writeError(w, "Email sign-in is not configured on this server. "+
+			"Use an invite token, or generate a pairing code from an already-paired device.",
+			http.StatusServiceUnavailable)
+		return
+	}
 
 	token, err := r.authService.GenerateMagicLink(email, request.DeviceName)
 	if errors.Is(err, auth.ErrRegistrationClosed) {
@@ -108,6 +119,15 @@ func (r *Router) createMagicLink(w http.ResponseWriter, req *http.Request) {
 	// POST body; the link is a convenience so end users can copy/paste or
 	// click through a web form that then calls the API.
 	link := r.buildMagicLinkURL(req, token)
+	if link == "" {
+		// Backstop: buildURL refuses without DOMAIN outside DEV_MODE.
+		// The pre-mint check above should make this unreachable.
+		log.Printf("magic-link refused: no DOMAIN to build emailed link from")
+		writeError(w, "Email sign-in is not configured on this server. "+
+			"Use an invite token, or generate a pairing code from an already-paired device.",
+			http.StatusServiceUnavailable)
+		return
+	}
 
 	if err := r.mailer.SendMagicLink(email, link, token); err != nil {
 		// No recipient address in logs.
@@ -330,12 +350,17 @@ func (r *Router) buildMagicLinkURL(req *http.Request, token string) string {
 
 // buildURL constructs an emailed-link URL for a path, carrying the token
 // in the query. When `DOMAIN` is configured we assume TLS is terminated
-// at a reverse proxy and use https://. Otherwise we fall back to the
-// incoming request's host and scheme so local development over plain
-// HTTP still produces a clickable link.
+// at a reverse proxy and use https://. Without DOMAIN it returns "" —
+// credential email fails closed rather than trusting the request Host
+// header, which an attacker can poison — except in DEV_MODE, where the
+// request host keeps local development over plain HTTP clickable (dev
+// mode signs in directly and never actually emails these links).
 func (r *Router) buildURL(req *http.Request, path, token string) string {
-	if r.config.Domain != "" {
-		return "https://" + r.config.Domain + path + "?token=" + token
+	if strings.TrimSpace(r.config.Domain) != "" {
+		return "https://" + strings.TrimSpace(r.config.Domain) + path + "?token=" + token
+	}
+	if !r.config.DevMode {
+		return ""
 	}
 	scheme := "http"
 	if req.TLS != nil {
