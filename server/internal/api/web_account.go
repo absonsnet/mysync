@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
 	"log"
@@ -273,6 +274,16 @@ func (r *Router) loginRequest(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	token, err := r.authService.GenerateWebLoginToken(email)
+	if errors.Is(err, auth.ErrRegistrationClosed) {
+		body := `
+<h1>Check your email</h1>
+<p class="tagline">If that address has a MySync account on this server,
+a sign-in link is on its way. It expires in 15 minutes and can be used
+once.</p>
+<div class="footer">MySync by ABSONS Technologies</div>`
+		writePage(w, http.StatusOK, "MySync — check your email", body)
+		return
+	}
 	if err != nil {
 		log.Printf("generate web login token: %v", err)
 		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Sign-in failed. Try again."))

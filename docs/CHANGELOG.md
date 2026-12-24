@@ -7,6 +7,26 @@ Changelog.
 
 ## [Unreleased]
 
+- Fixed a revoked-token error loop: manual sync no longer rotates a
+  fresh device token (rotation revoked the old token under the popup/
+  options/realtime, whose in-flight calls then failed "revoked" and
+  were misattributed to the new pairing). Failures for a superseded
+  token are now ignored everywhere; re-pairing then syncing is clean.
+- Server audit fixes: optional invite-only registration
+  (`REGISTRATION_MODE=invite`, silent for unknown emails), per-account
+  device cap (`MAX_DEVICES_PER_USER`, default 50), pairing codes are
+  unique across accounts (no cross-account redemption), placeholder
+  `JWT_SECRET` refuses to start, startup warning when SMTP is on but
+  `DOMAIN` is unset (emailed links would trust the Host header),
+  bookmark-tree depth cap with linear-time validation (deep-chain
+  freeze), snapshot timestamps clamped like events, shared-link
+  pending cap + expired sweep, owner-only DB file permissions,
+  realtime double-close race, one-off release-repair workflow removed.
+- UX polish: popup status pill/stat tiles/card devices/loading and
+  empty states, clearer re-pair guidance in popup and options,
+  focus rings and reduced-motion support, server-page card/alert/
+  choice styling with responsive stacking.
+
 - Popup tab search now shows its results: while searching, devices
   with matches expand automatically (grouping by device is kept),
   devices without matches are hidden, and every match is shown — the

@@ -2,12 +2,14 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"html"
 	"log"
 	"net/http"
 	"net/mail"
 	"strings"
 
+	"mysync-server/internal/auth"
 	"mysync-server/internal/models"
 )
 
@@ -87,6 +89,14 @@ func (r *Router) createMagicLink(w http.ResponseWriter, req *http.Request) {
 	}
 
 	token, err := r.authService.GenerateMagicLink(email, request.DeviceName)
+	if errors.Is(err, auth.ErrRegistrationClosed) {
+		// Invite-only server, unknown email: answer exactly as if a
+		// link was sent, so account existence is not leaked.
+		writeJSON(w, map[string]string{
+			"message": "Magic link sent to your email",
+		})
+		return
+	}
 	if err != nil {
 		log.Printf("Failed to generate magic link: %v", err)
 		writeError(w, "Failed to generate magic link", http.StatusInternalServerError)

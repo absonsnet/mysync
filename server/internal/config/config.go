@@ -56,6 +56,16 @@ type Config struct {
 	// can override this via the env var; falls back to "admin@localhost" so
 	// a zero-config startup still works.
 	BootstrapEmail string
+
+	// RegistrationMode: "open" (default; any email can create an
+	// account via magic link) or "invite" (only existing accounts and
+	// admin-issued invites; magic/web login for a new email is a
+	// silent no-op so account existence is not leaked).
+	RegistrationMode string
+
+	// MaxDevicesPerUser caps active devices per account (default 50).
+	// Bounds disk/abuse from one account minting devices without limit.
+	MaxDevicesPerUser int
 }
 
 // Load reads configuration from environment variables with sensible defaults
@@ -78,6 +88,8 @@ func Load() (*Config, error) {
 		MaxBodyBytes:       getEnvInt64("MAX_BODY_BYTES", 2*1024*1024),
 		RateLimitPerMinute: getEnvInt("RATE_LIMIT_PER_MINUTE", 120),
 		BootstrapEmail:     strings.ToLower(strings.TrimSpace(getEnv("BOOTSTRAP_EMAIL", "admin@localhost"))),
+		RegistrationMode:   strings.ToLower(strings.TrimSpace(getEnv("REGISTRATION_MODE", "open"))),
+		MaxDevicesPerUser:  getEnvInt("MAX_DEVICES_PER_USER", 50),
 	}
 
 	if config.TokenTTL <= 0 {
@@ -100,6 +112,27 @@ func (c *Config) Validate() error {
 
 	if len(c.JWTSecret) < 16 {
 		return fmt.Errorf("JWT_SECRET must be at least 16 characters for adequate entropy")
+	}
+	for _, placeholder := range []string{
+		"your-super-secret", "change-me", "changeme", "secret-secret",
+	} {
+		if strings.Contains(strings.ToLower(c.JWTSecret), placeholder) {
+			return fmt.Errorf("JWT_SECRET is still the shipped placeholder; set a real random secret (32+ characters)")
+		}
+	}
+	if c.RegistrationMode != "" && c.RegistrationMode != "open" &&
+		c.RegistrationMode != "invite" {
+		return fmt.Errorf("REGISTRATION_MODE must be 'open' or 'invite'")
+	}
+	if c.QuotaLimitMB < 0 || c.QuotaLimitMB > 1024*1024 {
+		return fmt.Errorf("QUOTA_LIMIT_MB out of range")
+	}
+	if !c.DevMode && c.SMTPHost != "" && strings.TrimSpace(c.Domain) == "" {
+		// Emailed credential links would be built from the request Host
+		// header, which an attacker can poison. Warn loudly rather than
+		// refuse to start (existing deployments may rely on the proxy
+		// Host); set DOMAIN to the public hostname to close this.
+		log.Printf("WARNING: SMTP is enabled but DOMAIN is unset; emailed sign-in links use the request Host header, which can be poisoned. Set DOMAIN to this server's public hostname.")
 	}
 
 	// Warn loudly below 32 chars but do not refuse to start: an existing

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -439,5 +440,33 @@ func TestParseAndLimitCrossSelections(t *testing.T) {
 	selections := limitCrossSelections(parseCrossSelections(req), dedupeListCap)
 	if len(selections) != 2 || selections[0] != "b1" || selections[1] != keepAllSelection {
 		t.Errorf("selections = %v, want only keep_0=b1 and keep_1=all", selections)
+	}
+}
+
+func TestValidateBookmarkNodesDepthCap(t *testing.T) {
+	// Deep chain: must reject fast (linear), not walk O(n^2).
+	var nodes []models.BookmarkNode
+	parent := ""
+	for i := 0; i < 5000; i++ {
+		id := fmt.Sprintf("n%d", i)
+		n := models.BookmarkNode{ID: id, Title: "f"}
+		if parent != "" {
+			p := parent
+			n.ParentID = &p
+		}
+		nodes = append(nodes, n)
+		parent = id
+	}
+	if _, _, errMsg := validateBookmarkNodes(nodes); errMsg == "" {
+		t.Fatal("deep chain accepted, want depth rejection")
+	}
+	// Shallow tree still validates.
+	url := "https://example.com/"
+	shallow := []models.BookmarkNode{
+		{ID: "root", Title: "root"},
+		{ID: "leaf", Title: "leaf", ParentID: strptr("root"), URL: &url},
+	}
+	if _, _, errMsg := validateBookmarkNodes(shallow); errMsg != "" {
+		t.Fatalf("shallow tree rejected: %s", errMsg)
 	}
 }

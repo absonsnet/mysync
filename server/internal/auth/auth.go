@@ -43,6 +43,12 @@ var (
 	// ErrTokenInvalid: malformed, bad signature, wrong type, or claims
 	// that do not reference a device token this server issued.
 	ErrTokenInvalid = errors.New("invalid token")
+	// ErrRegistrationClosed: REGISTRATION_MODE=invite and the email has
+	// no account yet. Handlers must answer exactly as for a known
+	// account (no email sent) so existence is not leaked.
+	ErrRegistrationClosed = errors.New("registration is invite-only")
+	// ErrDeviceLimit: account already has MaxDevicesPerUser devices.
+	ErrDeviceLimit = errors.New("device limit reached for this account")
 )
 
 // Service handles authentication operations
@@ -84,7 +90,7 @@ func (s *Service) GenerateMagicLink(email, deviceName string) (string, error) {
 	// Create or get user
 	user, err := s.createOrGetUser(email)
 	if err != nil {
-		return "", fmt.Errorf("failed to create/get user: %w", err)
+		return "", err
 	}
 
 	// Store magic link token
@@ -135,7 +141,7 @@ func (s *Service) GenerateInviteToken(email string, ttl time.Duration) (string, 
 		return "", fmt.Errorf("failed to generate invite token: %w", err)
 	}
 
-	user, err := s.createOrGetUser(email)
+	user, err := s.createOrGetUserMode(email, true)
 	if err != nil {
 		return "", fmt.Errorf("failed to create/get user: %w", err)
 	}
@@ -172,9 +178,32 @@ func (s *Service) ActivateWithInvite(token, deviceName, browser string) (*models
 // address. Minting revokes any prior unused pairing code for the user so
 // only the newest code can be redeemed.
 func (s *Service) GeneratePairingCode(userID string) (string, error) {
-	code, err := generateNumericCode(6)
-	if err != nil {
-		return "", fmt.Errorf("failed to generate pairing code: %w", err)
+	// Redemption looks a code up by hash alone, so an active code must
+	// be unique across ALL accounts or it could pair into a stranger's
+	// account. Regenerate on collision (6 digits: collisions become
+	// likely once many codes are live at once).
+	var code string
+	for attempt := 0; attempt < 20; attempt++ {
+		candidate, err := generateNumericCode(6)
+		if err != nil {
+			return "", fmt.Errorf("failed to generate pairing code: %w", err)
+		}
+		var clash int
+		if err := s.db.QueryRow(
+			`SELECT COUNT(*) FROM auth_tokens
+			 WHERE token_hash = ? AND type = 'pairing'
+			   AND revoked = FALSE AND expires_at > ?`,
+			hashToken(candidate), time.Now(),
+		).Scan(&clash); err != nil {
+			return "", err
+		}
+		if clash == 0 {
+			code = candidate
+			break
+		}
+	}
+	if code == "" {
+		return "", fmt.Errorf("failed to generate a unique pairing code; try again")
 	}
 
 	authToken := &models.AuthToken{
@@ -219,14 +248,46 @@ func (s *Service) consumeTokenAndCreateDevice(token, tokenType, deviceName, brow
 	}
 	defer tx.Rollback()
 
-	var tokenID, userID string
-	err = tx.QueryRow(
+	// Fetch up to two live matches: a pairing code that somehow matches
+	// two accounts must redeem into neither.
+	rows, err := tx.Query(
 		`SELECT id, user_id FROM auth_tokens
-		 WHERE token_hash = ? AND type = ? AND expires_at > ? AND revoked = FALSE`,
+		 WHERE token_hash = ? AND type = ? AND expires_at > ? AND revoked = FALSE
+		 LIMIT 2`,
 		tokenHash, tokenType, now,
-	).Scan(&tokenID, &userID)
+	)
 	if err != nil {
-		return nil, fmt.Errorf("invalid or expired %s token: %w", tokenType, err)
+		return nil, err
+	}
+	var matches [][2]string
+	for rows.Next() {
+		var id, uid string
+		if err := rows.Scan(&id, &uid); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		matches = append(matches, [2]string{id, uid})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(matches) != 1 {
+		return nil, fmt.Errorf("invalid or expired %s token", tokenType)
+	}
+	tokenID, userID := matches[0][0], matches[0][1]
+
+	if s.config != nil && s.config.MaxDevicesPerUser > 0 {
+		var deviceCount int
+		if err := tx.QueryRow(
+			`SELECT COUNT(*) FROM devices WHERE user_id = ? AND revoked_at IS NULL`,
+			userID,
+		).Scan(&deviceCount); err != nil {
+			return nil, err
+		}
+		if deviceCount >= s.config.MaxDevicesPerUser {
+			return nil, ErrDeviceLimit
+		}
 	}
 
 	res, err := tx.Exec(
@@ -376,7 +437,7 @@ func (s *Service) DevLogin(email, deviceName, browser string) (*models.ActivateR
 		browser = "unknown"
 	}
 
-	user, err := s.createOrGetUser(email)
+	user, err := s.createOrGetUserMode(email, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create/get user: %w", err)
 	}
@@ -668,14 +729,23 @@ func generateRandomToken(length int) (string, error) {
 }
 
 func generateNumericCode(length int) (string, error) {
-	bytes := make([]byte, length)
-	if _, err := rand.Read(bytes); err != nil {
-		return "", err
+	// Rejection sampling: byte % 10 is biased toward low digits.
+	out := make([]byte, 0, length)
+	buf := make([]byte, length*2)
+	for len(out) < length {
+		if _, err := rand.Read(buf); err != nil {
+			return "", err
+		}
+		for _, b := range buf {
+			if b < 250 { // largest multiple of 10 within a byte
+				out = append(out, '0'+(b%10))
+				if len(out) == length {
+					break
+				}
+			}
+		}
 	}
-	for i := range bytes {
-		bytes[i] = '0' + (bytes[i] % 10)
-	}
-	return string(bytes), nil
+	return string(out), nil
 }
 
 func hashToken(token string) string {
@@ -707,9 +777,27 @@ func (s *Service) getUserEmail(userID string) (string, error) {
 // the loser of the race reads back the winner's row instead of failing on
 // the unique-email constraint.
 func (s *Service) createOrGetUser(email string) (*models.User, error) {
+	return s.createOrGetUserMode(email, false)
+}
+
+// createOrGetUserMode: allowCreate=false honours REGISTRATION_MODE=invite
+// (magic-link / web-login sign-in); admin invite and dev paths pass true.
+func (s *Service) createOrGetUserMode(email string, allowCreate bool) (*models.User, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if len(email) > 254 {
 		return nil, fmt.Errorf("email address too long")
+	}
+	if !allowCreate && s.config != nil &&
+		s.config.RegistrationMode == "invite" {
+		var exists int
+		if err := s.db.QueryRow(
+			`SELECT COUNT(*) FROM users WHERE email = ?`, email,
+		).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if exists == 0 {
+			return nil, ErrRegistrationClosed
+		}
 	}
 
 	if _, err := s.db.Exec(
