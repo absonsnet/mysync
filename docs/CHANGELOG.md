@@ -7,6 +7,19 @@ Changelog.
 
 ## [Unreleased]
 
+- Extension UI rebuilt to the approved design: blue accent from the
+  icon on neutral surfaces, rounded cards, system font, status colours
+  only for status. Popup: status pill, primary Sync button with
+  last-synced line, always-visible search, device cards with browser
+  glyphs and tab-count pills, footer device/queue counts, amber
+  re-pair banner. Options: sidebar navigation (Connection, Sync,
+  Devices, Bookmarks, Tabs, History, Appearance, Advanced, About)
+  with active pill, section cards, switch toggles, key/value rows,
+  separated destructive actions. Dark mode mirrors via
+  `prefers-color-scheme` (explicit theme choice still honoured).
+  All settings, flows and behaviours preserved; store screenshots
+  predate this design and need refreshing before the next submission.
+
 - Credential email now fails closed when SMTP is enabled but `DOMAIN`
   is unset: device magic links and web sign-in links are refused
   (`503`, no token minted) instead of building the emailed link from
