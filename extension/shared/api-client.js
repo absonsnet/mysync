@@ -384,7 +384,10 @@
     const options = {
       method,
       headers,
-      signal: AbortSignal.timeout(t)
+      signal: AbortSignal.timeout(t),
+      // Never resend bodies (tabs/bookmarks/pairing) to a redirect
+      // target; the configured server answers directly.
+      redirect: 'error'
     };
 
     if (body && method !== 'GET') {
@@ -423,7 +426,9 @@
         const err = new APIError(errorMessage, response.status);
         if (response.status === 429) {
           const ra = parseInt(response.headers.get('Retry-After') || '', 10);
-          const waitMs = Number.isFinite(ra) && ra > 0 ? ra * 1000 : 60000;
+          const waitMs = Number.isFinite(ra) && ra > 0
+            ? Math.min(ra * 1000, 15 * 60 * 1000)
+            : 60000;
           this._rateLimitedUntil = Date.now() + waitMs;
           err.rateLimited = true;
           err.retryAfterMs = waitMs;

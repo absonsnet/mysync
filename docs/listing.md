@@ -1,4 +1,4 @@
-# Store listing copy — MySync 1.3.0
+# Store listing copy — MySync
 
 Copy-paste source for the Chrome Web Store and Firefox AMO listings.
 Privacy policy URL for both stores: link to `docs/PRIVACY.md` in the public
@@ -119,7 +119,7 @@ between their browsers via a user-configured server.
   being synced, sent only to the user-configured server. No other data
   collection.
 - Source code submission: the shipped JS is webpack-minified; upload
-  `dist/mysync-source-1.3.0.zip` (`make extension-source`) with the
+  `dist/mysync-source-<version>.zip` (`make extension-source`) with the
   submission. `docs/BUILDING.md` inside it reproduces the exact package:
   Node 20+, `npm ci`, `npm run build:firefox`.
 - Reviewer test account: reviewers need a server to pair against. Provide

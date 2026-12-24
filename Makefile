@@ -75,6 +75,7 @@ extension-firefox:
 .PHONY: extension-package
 extension-package: extension-chrome extension-firefox
 	@mkdir -p $(DIST_DIR)
+	rm -f $(DIST_DIR)/mysync-chrome-$(EXT_VERSION).zip $(DIST_DIR)/mysync-firefox-$(EXT_VERSION).zip
 	cd $(EXTENSION_DIR)/dist-chrome && zip -qr ../../$(DIST_DIR)/mysync-chrome-$(EXT_VERSION).zip .
 	cd $(EXTENSION_DIR)/dist-firefox && zip -qr ../../$(DIST_DIR)/mysync-firefox-$(EXT_VERSION).zip .
 	@unzip -p $(DIST_DIR)/mysync-chrome-$(EXT_VERSION).zip manifest.json | grep -q '"service_worker"' || { echo "ERROR: chrome zip manifest is not the Chrome manifest"; exit 1; }

@@ -829,6 +829,10 @@ class OptionsController {
   async savePairing({ serverUrl, deviceName, email, response }) {
     const deviceToken = response?.device_token || response?.deviceToken || '';
     const deviceId = response?.device_id || response?.deviceId || '';
+    if (!deviceToken || !deviceId) {
+      // Malformed success response must not wipe an existing pairing.
+      throw new Error('Server returned an incomplete pairing response; existing pairing kept');
+    }
     const next = await this.saveConfiguration({
       serverUrl,
       deviceName,
