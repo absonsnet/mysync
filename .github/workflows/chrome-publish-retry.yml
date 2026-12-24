@@ -1,0 +1,114 @@
+name: Chrome Publish Retry
+
+# Manual recovery for a Chrome Web Store publish that failed after the
+# extension release tag was pushed. Re-running the failed job reuses the
+# workflow as of the tag, so fixes to diagnostics (or a dashboard change
+# such as adding Privacy practices justifications for new permissions)
+# need this dispatchable path instead. It downloads the already-released
+# Chrome zip from the GitHub Release and re-uploads + submits it; it
+# never re-tags or rebuilds. See docs/RELEASING.md.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Extension version already released on GitHub (e.g. 1.5.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extension-release
+  cancel-in-progress: false
+
+jobs:
+  chrome:
+    name: Upload and publish to Chrome Web Store
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      CHROME_PUBLISHER_ID: ${{ secrets.CHROME_PUBLISHER_ID }}
+      CHROME_EXTENSION_ID: ${{ secrets.CHROME_EXTENSION_ID }}
+      CHROME_CLIENT_ID: ${{ secrets.CHROME_CLIENT_ID }}
+      CHROME_CLIENT_SECRET: ${{ secrets.CHROME_CLIENT_SECRET }}
+      CHROME_REFRESH_TOKEN: ${{ secrets.CHROME_REFRESH_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download released Chrome zip
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # Joint releases are titled "MySync vX.Y.Z", single-side
+          # "Extension vX.Y.Z"; the asset name is the same either way.
+          # Try both tags that can carry the asset.
+          ok=0
+          for tag in "ext-v${VERSION}" "server-v${VERSION}"; do
+            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+                --pattern "mysync-chrome-${VERSION}.zip" --dir dist; then
+              ok=1; break
+            fi
+          done
+          if [ "$ok" != 1 ]; then
+            echo "mysync-chrome-${VERSION}.zip not found on ext-v${VERSION} or server-v${VERSION} releases"
+            exit 1
+          fi
+          ls -l dist
+      - name: Upload and publish via Chrome Web Store API v2
+        run: |
+          set -euo pipefail
+          for v in CHROME_PUBLISHER_ID CHROME_EXTENSION_ID CHROME_CLIENT_ID CHROME_CLIENT_SECRET CHROME_REFRESH_TOKEN; do
+            if [ -z "${!v:-}" ]; then echo "Missing secret: $v"; exit 1; fi
+          done
+          access_token="$(curl -sf https://oauth2.googleapis.com/token \
+            -d client_id="$CHROME_CLIENT_ID" \
+            -d client_secret="$CHROME_CLIENT_SECRET" \
+            -d refresh_token="$CHROME_REFRESH_TOKEN" \
+            -d grant_type=refresh_token | jq -r .access_token)"
+          item="publishers/${CHROME_PUBLISHER_ID}/items/${CHROME_EXTENSION_ID}"
+          auth="Authorization: Bearer ${access_token}"
+
+          # curl -sf hides the error body; capture status + body so a
+          # store rejection is diagnosable from the log alone.
+          api() {
+            local out status
+            out="$(mktemp)"
+            status="$(curl -sS -o "$out" -w '%{http_code}' "$@")" || status="000"
+            echo "HTTP $status" >&2
+            cat "$out" >&2; echo >&2
+            cat "$out"
+            rm -f "$out"
+            [ "$status" -ge 200 ] && [ "$status" -lt 300 ]
+          }
+
+          echo "Current item status:"
+          api -H "$auth" \
+            "https://chromewebstore.googleapis.com/v2/${item}:fetchStatus" | jq . || true
+
+          echo "Uploading mysync-chrome-${VERSION}.zip"
+          upload="$(api -X POST -H "$auth" -H 'Content-Type: application/zip' \
+            -T "dist/mysync-chrome-${VERSION}.zip" \
+            "https://chromewebstore.googleapis.com/upload/v2/${item}:upload")"
+          echo "$upload" | jq .
+          state="$(echo "$upload" | jq -r .uploadState)"
+          tries=0
+          while [ "$state" = "IN_PROGRESS" ] && [ "$tries" -lt 30 ]; do
+            sleep 10; tries=$((tries + 1))
+            state="$(curl -sf -H "$auth" \
+              "https://chromewebstore.googleapis.com/v2/${item}:fetchStatus" \
+              | jq -r .lastAsyncUploadState)"
+            echo "Upload state: $state"
+          done
+          if [ "$state" != "SUCCEEDED" ]; then
+            echo "Chrome upload did not succeed (state=$state)"; exit 1
+          fi
+
+          echo "Submitting for publish (100% on approval)"
+          publish="$(api -X POST -H "$auth" -H 'Content-Type: application/json' \
+            -d '{"publishType":"DEFAULT_PUBLISH","deployInfos":[{"deployPercentage":100}],"skipReview":false,"blockOnWarnings":false}' \
+            "https://chromewebstore.googleapis.com/v2/${item}:publish")" || {
+            echo "Chrome publish submission failed; HTTP status and body above."
+            echo "Common cause: new permissions need Privacy practices justifications in the dashboard, or a previous submission is still pending."
+            exit 1
+          }
+          echo "$publish" | jq .
