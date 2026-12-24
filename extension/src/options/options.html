@@ -25,7 +25,11 @@
     <main class="main-content" id="optionsMain">
       <!-- Re-pair banner: shown when authed calls fail (expired/revoked/invalid) -->
       <div class="auth-banner" id="authBanner" style="display: none;" role="alert">
+        <p class="auth-banner-title">Action needed: pair this browser again</p>
         <p class="auth-banner-text" id="authBannerText"></p>
+        <p class="auth-banner-hint">Your tabs and bookmarks in this browser are safe.
+          Re-pairing below creates a fresh device entry; nothing local is deleted.
+          Use a magic link, a pairing code from another paired browser, or an invite token.</p>
         <button class="secondary-btn" id="authBannerBtn" type="button">Go to Setup to re-pair</button>
       </div>
       <aside class="sidebar" aria-label="Settings navigation">
