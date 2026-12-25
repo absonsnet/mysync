@@ -10,6 +10,37 @@ function isBackgroundUnavailableError(err) {
   );
 }
 
+// Firefox (especially Android) suspends the background event page, so the
+// first sendMessage after the popup opens can fail with "Receiving end
+// does not exist" even though the server is perfectly reachable. That is
+// a local wake-up race, never evidence about the server: retry a few
+// times with short backoff (each attempt also nudges the event page
+// awake) and only then fall back to a direct server check.
+const BACKGROUND_RETRY_DELAYS_MS = [150, 400];
+
+function backgroundRetrySleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sendMessageToBackground(message, { send, delays, sleep } = {}) {
+  const sendFn = send || ((msg) => ext.runtime.sendMessage(msg));
+  const waits = delays || BACKGROUND_RETRY_DELAYS_MS;
+  const sleepFn = sleep || backgroundRetrySleep;
+  let lastError = null;
+  for (let attempt = 0; attempt <= waits.length; attempt++) {
+    try {
+      return await sendFn(message);
+    } catch (error) {
+      lastError = error;
+      if (!isBackgroundUnavailableError(error) || attempt >= waits.length) {
+        throw error;
+      }
+      await sleepFn(waits[attempt]);
+    }
+  }
+  throw lastError;
+}
+
 const OPTIONS_TAB_KEY = 'optionsOpenTab';
 
 function isOnlyHeartbeatSyncStateChange(storageChange) {
@@ -212,9 +243,16 @@ class PopupController {
   async runLocalServerProbe() {
     const config = await this.storage.getConfig();
     if (!config?.serverUrl) {
-      return;
+      return { ok: false, skipped: true, reachable: false, authenticated: false };
     }
-    await MySyncPolicy.verifyServerAndAuth(this.storage, this.apiClient);
+    return MySyncPolicy.verifyServerAndAuth(this.storage, this.apiClient);
+  }
+
+  /** Popup-to-background message with wake-up retries (see above). */
+  async sendToBackground(message) {
+    return sendMessageToBackground(message, {
+      delays: this._backgroundRetryDelays || BACKGROUND_RETRY_DELAYS_MS
+    });
   }
 
   async fetchSyncStatus() {
@@ -1014,35 +1052,40 @@ class PopupController {
 
   async getSyncStatus() {
     try {
-      const response = await ext.runtime.sendMessage({ type: 'GET_SYNC_STATUS' });
+      const response = await this.sendToBackground({ type: 'GET_SYNC_STATUS' });
       return response.success ? response.status : {};
     } catch (error) {
       if (!isBackgroundUnavailableError(error)) {
         logger.warn('Failed to get sync status from background, falling back to local storage:', error);
       }
-      const config = await this.storage.getConfig();
-      const syncState = await this.storage.getSyncState();
-      const queuedEvents = await this.storage.getQueuedEvents();
-      const snapshot = await this.storage.getTabSnapshot();
-      return {
-        configured: !!(config.serverUrl && config.deviceToken),
-        lastSyncTime: syncState?.lastSyncTime || null,
-        isSyncing: false,
-        queuedEvents: queuedEvents?.length || 0,
-        backoffMs: null,
-        tabStats: { syncableTabs: snapshot?.length || 0 },
-        lastSyncResult: syncState?.lastSyncResult || null,
-        serverUrl: config.serverUrl || null,
-        online: typeof navigator !== 'undefined' ? navigator.onLine : true,
-        serverReachable: syncState?.serverReachable,
-        lastHeartbeatAt: syncState?.lastHeartbeatAt || null,
-        lastServerError: syncState?.lastServerError || null,
-        authState: syncState?.authState || null,
-        lastAuthFailureAt: syncState?.lastAuthFailureAt || null,
-        rateLimitedForMs: Math.max(0, (syncState?.rateLimitedUntil || 0) - Date.now()),
-        serverEpochSupported: syncState?.serverEpochSupported !== false
-      };
+      return this.localSyncStatus();
     }
+  }
+
+  /** Sync status from storage alone, for when the background is asleep. */
+  async localSyncStatus() {
+    const config = await this.storage.getConfig();
+    const syncState = await this.storage.getSyncState();
+    const queuedEvents = await this.storage.getQueuedEvents();
+    const snapshot = await this.storage.getTabSnapshot();
+    return {
+      configured: !!(config.serverUrl && config.deviceToken),
+      lastSyncTime: syncState?.lastSyncTime || null,
+      isSyncing: false,
+      queuedEvents: queuedEvents?.length || 0,
+      backoffMs: null,
+      tabStats: { syncableTabs: snapshot?.length || 0 },
+      lastSyncResult: syncState?.lastSyncResult || null,
+      serverUrl: config.serverUrl || null,
+      online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+      serverReachable: syncState?.serverReachable,
+      lastHeartbeatAt: syncState?.lastHeartbeatAt || null,
+      lastServerError: syncState?.lastServerError || null,
+      authState: syncState?.authState || null,
+      lastAuthFailureAt: syncState?.lastAuthFailureAt || null,
+      rateLimitedForMs: Math.max(0, (syncState?.rateLimitedUntil || 0) - Date.now()),
+      serverEpochSupported: syncState?.serverEpochSupported !== false
+    };
   }
 
   async performManualSync() {
@@ -1054,7 +1097,7 @@ class PopupController {
     const label = parts.length > 0 ? `Syncing ${parts.join(', ')}...` : 'Syncing...';
     this.showLoading(label);
     try {
-      const response = await ext.runtime.sendMessage({ type: 'MANUAL_SYNC' });
+      const response = await this.sendToBackground({ type: 'MANUAL_SYNC' });
       if (response.success) {
         await this.updateUI();
         this.hideLoading();
@@ -1215,24 +1258,51 @@ class PopupController {
     this.showLoading('Testing server...');
     try {
       this.shouldPingHeartbeat = true;
-      const r = await ext.runtime.sendMessage({ type: 'PING_HEARTBEAT' });
+      const r = await this.sendToBackground({ type: 'PING_HEARTBEAT' });
       this.hideLoading();
       if (r?.success && r.status) {
-        this.updateStatusIndicator(r.status);
-        this.updateAuthBanner(r.status);
-        if (r.status.authState) {
-          this.showError(MySyncPolicy.authStateMessage(r.status.authState));
-        } else if (r.status.serverReachable === false) {
-          this.showError(r.status.lastServerError || 'Server unreachable');
-        } else {
-          this.showSuccessToast('Server is reachable and this device is paired');
-        }
+        this.presentHealthStatus(r.status);
       } else {
         this.showError('Health check did not return status');
       }
     } catch (error) {
+      if (!isBackgroundUnavailableError(error)) {
+        this.hideLoading();
+        this.showError('Health check failed: ' + error.message);
+        return;
+      }
+      // Background event page stayed asleep through the retries. That
+      // says nothing about the server — check it directly from here
+      // (healthz + authed call, healing an expired token once) and let
+      // that verdict replace any stale "unreachable" state.
+      let direct = null;
+      try {
+        direct = await this.runLocalServerProbe();
+      } catch (probeError) {
+        logger.warn('Direct health check failed:', probeError);
+      }
       this.hideLoading();
-      this.showError('Health check failed: ' + error.message);
+      if (!direct || direct.skipped) {
+        this.showError('Extension background is restarting — try again in a moment.');
+        return;
+      }
+      const status = await this.localSyncStatus();
+      this.presentHealthStatus(status, direct);
+    }
+  }
+
+  presentHealthStatus(status, direct = null) {
+    this.updateStatusIndicator(status);
+    this.updateAuthBanner(status);
+    const authState = status.authState || direct?.authState;
+    if (authState) {
+      this.showError(MySyncPolicy.authStateMessage(authState));
+    } else if (status.serverReachable === false || direct?.reachable === false) {
+      this.showError(direct?.error || status.lastServerError || 'Server unreachable');
+    } else if (direct && !direct.ok && direct.error) {
+      this.showError(direct.error);
+    } else {
+      this.showSuccessToast('Server is reachable and this device is paired');
     }
   }
 
@@ -1240,7 +1310,7 @@ class PopupController {
     this.elements.refreshBtn.style.animation = 'spin 1s linear infinite';
     this.showLoading('Pulling latest…');
     try {
-      const response = await ext.runtime.sendMessage({ type: 'REFRESH_FROM_SERVER' });
+      const response = await this.sendToBackground({ type: 'REFRESH_FROM_SERVER' });
       this.shouldPingHeartbeat = true;
       if (response?.success && !response.result?.error && !response.result?.skipped) {
         await this.updateRemoteDevices();
@@ -1253,7 +1323,41 @@ class PopupController {
         this.showError(response?.error || 'Refresh failed');
       }
     } catch (e) {
-      this.showError('Refresh failed: ' + (e?.message || String(e)));
+      if (!isBackgroundUnavailableError(e)) {
+        this.showError('Refresh failed: ' + (e?.message || String(e)));
+      } else {
+        // Background stayed asleep: pull directly instead of blaming
+        // the server for a local wake-up failure.
+        try {
+          await this.performDirectSync();
+          this.shouldPingHeartbeat = true;
+          await this.updateRemoteDevices();
+          const status = await this.localSyncStatus();
+          this.updateStatusIndicator(status);
+          this.updateAuthBanner(status);
+          this.showSuccessToast('List updated from server');
+        } catch (directError) {
+          const cfg = await this.storage.getConfig();
+          const authState = MySyncPolicy.classifyAuthError(directError, cfg);
+          if (authState) {
+            await MySyncPolicy.persistAuthFailure(this.storage, authState, {
+              attemptedToken: directError.attemptedToken || cfg.deviceToken
+            });
+            const status = await this.localSyncStatus();
+            this.updateStatusIndicator(status);
+            this.updateAuthBanner(status);
+            this.showError(MySyncPolicy.authStateMessage(authState));
+          } else {
+            await this.storage.setSyncState({
+              lastServerError: directError.message,
+              serverReachable: !!(directError.statusCode || directError.status)
+            });
+            const status = await this.localSyncStatus();
+            this.updateStatusIndicator(status);
+            this.showError('Refresh failed: ' + directError.message);
+          }
+        }
+      }
     } finally {
       this.hideLoading();
       this.elements.refreshBtn.style.animation = '';
@@ -1300,7 +1404,7 @@ class PopupController {
     timeline.innerHTML = '<div class="loading-message">Loading history…</div>';
 
     try {
-      const response = await ext.runtime.sendMessage({ type: 'GET_UNIFIED_HISTORY' });
+      const response = await this.sendToBackground({ type: 'GET_UNIFIED_HISTORY' });
       if (response?.success && response.items?.length > 0) {
         this._historyItems = response.items;
         this.renderHistoryTimeline(response.items, timeline);
@@ -1568,3 +1672,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 window.addEventListener('unload', () => {
   logger.log('Popup closed');
 });
+
+// Exposed for unit tests (popup wake-up retries / direct fallback).
+if (typeof globalThis !== 'undefined') {
+  globalThis.MySyncPopup = {
+    PopupController,
+    isBackgroundUnavailableError,
+    sendMessageToBackground,
+    BACKGROUND_RETRY_DELAYS_MS
+  };
+}

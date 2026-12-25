@@ -5,6 +5,20 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
+## [Unreleased]
+
+- Fixed the popup showing "Server unreachable" / "Health check failed:
+  Could not establish connection. Receiving end does not exist." on
+  Firefox Android while Settings' test connection passed. That error
+  means the suspended background event page did not answer the popup —
+  a local wake-up race, not a server verdict. Popup messages to the
+  background (health, sync, refresh, status, history) now retry with
+  short backoff; if the background still does not wake, the health
+  check and refresh fall back to a direct server check from the popup
+  (healthz plus an authed call, healing an expired token once), which
+  clears any stale unreachable state. Only a real direct failure is
+  reported as a server error.
+
 ## [MySync 1.5.0] — 2026-12-24
 
 - Extension UI rebuilt to the approved design: blue accent from the
