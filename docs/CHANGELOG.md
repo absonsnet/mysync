@@ -5,6 +5,12 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
+## [Unreleased]
+
+- Popup and options headers no longer put the MySync logo on a blue
+  tile; the folder icon (transparent outside the folder shape) now
+  sits directly on the neutral header surface.
+
 ## [Extension 1.5.2] — 2026-12-25
 
 - Send-to-device now follows Chrome's behaviour: a received link

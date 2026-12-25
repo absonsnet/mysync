@@ -2094,8 +2094,8 @@ body{font-size:14px}
 .container{max-width:1180px;padding:28px 24px 64px}
 .header{align-items:center;margin-bottom:26px;padding-bottom:18px}
 .header .logo h1{font-size:22px;font-weight:700;align-items:center;gap:10px}
-.header .logo h1::before{width:34px;height:34px;border-radius:10px;margin:0;transform:none;
-  background:var(--accent) url('../../icons/icon-32.png') center/26px no-repeat}
+.header .logo h1::before{width:34px;height:34px;margin:0;transform:none;
+  background:url('../../icons/icon-32.png') center/contain no-repeat}
 .header .version{text-transform:none;letter-spacing:0;font-family:var(--font-sans);font-size:12px}
 .theme-toggle{background:var(--bg-panel);border-color:var(--line-strong);padding:7px 14px;font-weight:600}
 .theme-toggle:hover{color:var(--accent);border-color:var(--accent)}
