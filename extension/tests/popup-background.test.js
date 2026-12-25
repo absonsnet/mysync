@@ -173,3 +173,54 @@ describe('refreshRemoteTabs with a suspended background', () => {
     expect(popup.statuses.at(-1).serverReachable).toBe(true);
   });
 });
+
+describe('received-links inbox in the popup', () => {
+  async function inboxPopup() {
+    const popup = await pairedPopup(fakeApi());
+    popup.elements = {
+      receivedLinksSection: document.createElement('div'),
+      receivedLinksList: document.createElement('div')
+    };
+    await popup.storage.set('receivedSharedLinks', [{
+      id: 'link-1',
+      url: 'https://example.com/article',
+      title: 'An article',
+      senderDeviceName: 'Desktop Firefox',
+      receivedAt: Date.now()
+    }]);
+    return popup;
+  }
+
+  test('opening the popup fetches queued links and renders the inbox', async () => {
+    const popup = await inboxPopup();
+    global.browser.runtime.sendMessage.mockResolvedValue({ success: true });
+    await popup.refreshReceivedLinks();
+    expect(global.browser.runtime.sendMessage).toHaveBeenCalledWith(
+      { type: 'FETCH_SHARED_LINKS' });
+    expect(popup.elements.receivedLinksSection.style.display).toBe('block');
+    expect(popup.elements.receivedLinksList.textContent)
+      .toContain('An article');
+    expect(popup.elements.receivedLinksList.textContent)
+      .toContain('Desktop Firefox');
+  });
+
+  test('open creates the tab and clears the inbox entry', async () => {
+    const popup = await inboxPopup();
+    global.browser.tabs.create.mockClear();
+    await popup.openReceivedLink({
+      id: 'link-1', url: 'https://example.com/article'
+    });
+    expect(global.browser.tabs.create).toHaveBeenCalledWith(
+      { url: 'https://example.com/article' });
+    expect(await popup.storage.get('receivedSharedLinks', [])).toEqual([]);
+    expect(popup.elements.receivedLinksSection.style.display).toBe('none');
+  });
+
+  test('dismiss clears without opening', async () => {
+    const popup = await inboxPopup();
+    global.browser.tabs.create.mockClear();
+    await popup.dismissReceivedLink({ id: 'link-1' });
+    expect(global.browser.tabs.create).not.toHaveBeenCalled();
+    expect(await popup.storage.get('receivedSharedLinks', [])).toEqual([]);
+  });
+});

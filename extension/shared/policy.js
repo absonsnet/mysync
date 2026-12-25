@@ -300,8 +300,10 @@
    * - 'ignore': already handled (realtime + fetch delivered it twice),
    *   malformed, or not an http/https URL — ack it away, never open or
    *   notify. A poison link must not wedge the queue.
-   * - 'open': the user enabled auto-open for received links.
-   * - 'notify': default — a notification the user clicks to open.
+   * - 'open': default (Chrome send-to-device behaviour) — the link
+   *   opens in a new tab as soon as this device receives it, or on
+   *   next startup/fetch when it was offline.
+   * - 'notify': only when the user explicitly turned auto-open off.
    */
   function decideSharedLinkAction(link, options) {
     const opts = options || {};
@@ -312,7 +314,7 @@
     if (sharedLinkSeenIds(opts.seen).has(normalized.id)) {
       return 'ignore';
     }
-    return opts.autoOpen === true ? 'open' : 'notify';
+    return opts.autoOpen === false ? 'notify' : 'open';
   }
 
   /** Notification title/message for a received link. */
@@ -324,6 +326,55 @@
         ? `${normalized.title}\n${normalized.url}`
         : normalized.url
     };
+  }
+
+  // Received-links inbox: a notification is transient (OS may suppress
+  // or auto-dismiss it, and the link is acked once shown), so every
+  // notified link is also kept locally until the user opens or
+  // dismisses it in the popup. Entries: {id,url,title,senderDeviceName,
+  // receivedAt}; pruned after the server TTL, capped.
+  const RECEIVED_LINK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const RECEIVED_LINK_MAX = 50;
+
+  function pruneReceivedSharedLinks(list, nowMs) {
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    const kept = [];
+    const seen = new Set();
+    for (const entry of Array.isArray(list) ? list : []) {
+      const normalized = normalizeSharedLink(entry);
+      if (!normalized || !isSyncableUrl(normalized.url) || seen.has(normalized.id)) {
+        continue;
+      }
+      const receivedAt = entry && typeof entry.receivedAt === 'number'
+        ? entry.receivedAt
+        : now;
+      if (now - receivedAt > RECEIVED_LINK_TTL_MS) {
+        continue;
+      }
+      seen.add(normalized.id);
+      kept.push({ ...normalized, receivedAt });
+    }
+    return kept.slice(-RECEIVED_LINK_MAX);
+  }
+
+  /** Add one received link to the inbox (newest last); input untouched. */
+  function addReceivedSharedLink(list, link, nowMs) {
+    const normalized = normalizeSharedLink(link);
+    if (!normalized || !isSyncableUrl(normalized.url)) {
+      return pruneReceivedSharedLinks(list, nowMs);
+    }
+    const now = typeof nowMs === 'number' ? nowMs : Date.now();
+    const without = (Array.isArray(list) ? list : [])
+      .filter((entry) => !entry || String(entry.id || '') !== normalized.id);
+    return pruneReceivedSharedLinks(
+      [...without, { ...normalized, receivedAt: now }], now);
+  }
+
+  /** Remove one inbox entry by link id; input untouched. */
+  function removeReceivedSharedLink(list, linkId, nowMs) {
+    const without = (Array.isArray(list) ? list : [])
+      .filter((entry) => !entry || String(entry.id || '') !== String(linkId || ''));
+    return pruneReceivedSharedLinks(without, nowMs);
   }
 
   /** Normalize a server URL for comparison/storage: trim, no trailing slash. */
@@ -834,6 +885,9 @@
     rememberSharedLink,
     decideSharedLinkAction,
     sharedLinkNotification,
+    pruneReceivedSharedLinks,
+    addReceivedSharedLink,
+    removeReceivedSharedLink,
     normalizeServerUrl,
     serverOriginPattern,
     hasServerHostPermission,

@@ -114,10 +114,11 @@ describe('decideSharedLinkAction (receiver)', () => {
     target_device_id: 'own-1'
   };
 
-  test('default is notify (auto-open off)', () => {
+  test('default is auto-open; explicit off is notify', () => {
+    expect(policy.decideSharedLinkAction(link, { seen: [] })).toBe('open');
+    expect(policy.decideSharedLinkAction(link, {})).toBe('open');
     expect(policy.decideSharedLinkAction(link, { autoOpen: false, seen: [] }))
       .toBe('notify');
-    expect(policy.decideSharedLinkAction(link, {})).toBe('notify');
   });
 
   test('auto-open setting opens immediately', () => {
@@ -246,11 +247,11 @@ describe('sharedLinkAutoOpen setting', () => {
     global.resetMockExtension();
   });
 
-  test('defaults off and round-trips through config', async () => {
+  test('defaults on; explicit off round-trips through config', async () => {
     const storage = new global.StorageManager();
-    expect((await storage.getConfig()).sharedLinkAutoOpen).toBe(false);
-    await storage.setConfig({ sharedLinkAutoOpen: true });
     expect((await storage.getConfig()).sharedLinkAutoOpen).toBe(true);
+    await storage.setConfig({ sharedLinkAutoOpen: false });
+    expect((await storage.getConfig()).sharedLinkAutoOpen).toBe(false);
   });
 
   test('survives export/import validation', async () => {
@@ -259,5 +260,46 @@ describe('sharedLinkAutoOpen setting', () => {
     const exported = await storage.exportData();
     const clean = storage.validateImportData(exported);
     expect(clean.config.sharedLinkAutoOpen).toBe(true);
+  });
+});
+
+describe('received-links inbox', () => {
+  const link = {
+    id: 'link-1',
+    url: 'https://example.com/',
+    title: 'Example',
+    sender_device_name: 'Desktop Firefox'
+  };
+
+  test('add keeps a findable copy; remove clears it', () => {
+    const inbox = policy.addReceivedSharedLink([], link, 1000);
+    expect(inbox).toEqual([{
+      id: 'link-1',
+      url: 'https://example.com/',
+      title: 'Example',
+      senderDeviceId: '',
+      senderDeviceName: 'Desktop Firefox',
+      targetDeviceId: '',
+      receivedAt: 1000
+    }]);
+    expect(policy.removeReceivedSharedLink(inbox, 'link-1', 2000)).toEqual([]);
+  });
+
+  test('re-adding the same link dedupes instead of stacking', () => {
+    const once = policy.addReceivedSharedLink([], link, 1000);
+    const twice = policy.addReceivedSharedLink(once, link, 2000);
+    expect(twice).toHaveLength(1);
+    expect(twice[0].receivedAt).toBe(2000);
+  });
+
+  test('prune drops expired and non-http entries', () => {
+    const now = 100 * 24 * 60 * 60 * 1000;
+    const list = [
+      { ...link, id: 'old', receivedAt: now - 8 * 24 * 60 * 60 * 1000 },
+      { ...link, id: 'bad', url: 'javascript:alert(1)', receivedAt: now },
+      { ...link, id: 'fresh', receivedAt: now }
+    ];
+    expect(policy.pruneReceivedSharedLinks(list, now).map((l) => l.id))
+      .toEqual(['fresh']);
   });
 });

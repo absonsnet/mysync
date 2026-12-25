@@ -201,6 +201,18 @@ class BackgroundService {
       if (needsAttention) {
         await this.ext.action.setBadgeText({ text: '?' });
         await this.ext.action.setBadgeBackgroundColor({ color: '#f39c12' });
+        return;
+      }
+      // Received links waiting in the popup inbox: the notification
+      // alone is transient, so the badge carries the count until the
+      // user opens or dismisses them.
+      const inbox = MySyncPolicy.pruneReceivedSharedLinks
+        ? MySyncPolicy.pruneReceivedSharedLinks(
+            await this.storage.get('receivedSharedLinks', []))
+        : [];
+      if (inbox.length > 0) {
+        await this.ext.action.setBadgeText({ text: String(inbox.length) });
+        await this.ext.action.setBadgeBackgroundColor({ color: '#2273e8' });
       } else {
         await this.ext.action.setBadgeText({ text: '' });
       }
@@ -257,11 +269,10 @@ class BackgroundService {
           logger.warn('Shared-link notification click failed:', e));
       });
     }
-    if (this.ext.notifications && this.ext.notifications.onClosed) {
-      this.ext.notifications.onClosed.addListener((notificationId) => {
-        void this.forgetSharedLinkNotification(notificationId).catch(() => {});
-      });
-    }
+    // Deliberately no notifications.onClosed handler: it fires on
+    // system auto-dismiss too, and forgetting the click target then
+    // broke opening the link from the notification centre afterwards.
+    // The popup inbox is the persistent copy; entries prune by age.
     // The options page refreshes cachedDevicesList when it loads,
     // renames, or revokes devices; rebuild the menu from that cache so
     // the submenu follows the device list without another fetch.
@@ -612,10 +623,13 @@ class BackgroundService {
               }
             }
           }
+          // A manual sync is also "check for links sent to me".
+          await this.fetchPendingSharedLinks('manualSync').catch((e) =>
+            logger.warn('Pending shared links fetch failed:', e));
           sendResponse({ success: true, result });
           break;
         }
-          
+
         case 'GET_SYNC_STATUS': {
           const status = await this.syncManager.getSyncStatus();
           this.startRealtimeListener();
@@ -636,7 +650,15 @@ class BackgroundService {
 
         case 'REFRESH_FROM_SERVER': {
           const result = await this.syncManager.performSync({ full: true, manual: true });
+          await this.fetchPendingSharedLinks('refresh').catch((e) =>
+            logger.warn('Pending shared links fetch failed:', e));
           sendResponse({ success: true, result });
+          break;
+        }
+
+        case 'UPDATE_ICON_BADGE': {
+          await this.updateIconBadge();
+          sendResponse({ success: true });
           break;
         }
 
@@ -1073,8 +1095,9 @@ class BackgroundService {
   // Send link to device. Sender: "Send to device" context-menu submenu
   // (link + page contexts) and the popup chooser. Receiver: realtime
   // shared_link events plus pending fetches on startup/periodic sync;
-  // notification-click by default, auto-open only when the user turned
-  // sharedLinkAutoOpen on. Every handled link is remembered locally
+  // auto-open in a new tab by default (Chrome behaviour), notification
+  // + popup inbox only when the user turned sharedLinkAutoOpen off.
+  // Every handled link is remembered locally
   // (dedupe) and acked server-side (deleted), so it is delivered once.
   // ------------------------------------------------------------------
 
@@ -1195,19 +1218,33 @@ class BackgroundService {
   }
 
   /** Best-effort user notification; never throws into callers. */
-  async showSharedLinkNotification(notificationId, title, message) {
+  async showSharedLinkNotification(notificationId, title, message, options = {}) {
     if (!this.ext.notifications || typeof this.ext.notifications.create !== 'function') {
       return false;
     }
+    const base = {
+      type: 'basic',
+      iconUrl: this.ext.runtime.getURL('icons/icon-128.png'),
+      title,
+      message
+    };
     try {
-      await this.ext.notifications.create(notificationId, {
-        type: 'basic',
-        iconUrl: this.ext.runtime.getURL('icons/icon-128.png'),
-        title,
-        message
-      });
+      // Received links stay until acted on where the platform allows
+      // it (Chrome); a platform that rejects the flag gets the plain
+      // notification instead of none.
+      await this.ext.notifications.create(notificationId,
+        options.requireInteraction ? { ...base, requireInteraction: true } : base);
       return true;
     } catch (e) {
+      if (options.requireInteraction) {
+        try {
+          await this.ext.notifications.create(notificationId, base);
+          return true;
+        } catch (e2) {
+          logger.warn('Could not show notification:', e2);
+          return false;
+        }
+      }
       logger.warn('Could not show notification:', e);
       return false;
     }
@@ -1337,19 +1374,25 @@ class BackgroundService {
       return;
     }
     const notificationId = `mysync-shared-link:${link.id}`;
-    // Persist the click target first: the service worker may restart
-    // before the user clicks, and the click handler reads it back.
+    // Persist the click target and the popup inbox entry first: the
+    // service worker may restart before the user clicks, the OS may
+    // suppress or auto-dismiss the notification, and the link is
+    // acked once shown — the inbox is what guarantees it is findable.
     const urls = await this.storage.get('sharedLinkNotificationUrls', {});
     urls[notificationId] = link.url;
     await this.storage.set('sharedLinkNotificationUrls', urls);
+    await this.storage.set('receivedSharedLinks',
+      MySyncPolicy.addReceivedSharedLink(
+        await this.storage.get('receivedSharedLinks', []), link));
     const note = MySyncPolicy.sharedLinkNotification(link);
     const shown = await this.showSharedLinkNotification(
-      notificationId, note.title, note.message);
+      notificationId, note.title, note.message, { requireInteraction: true });
+    await this.updateIconBadge();
     if (!shown) {
       // Notifications unavailable: open the tab rather than lose a
-      // link someone deliberately sent to this device.
+      // link someone deliberately sent to this device. It stays in
+      // the inbox too, so the popup still shows what arrived.
       logger.warn('Notification unavailable; opening received link instead');
-      await this.forgetSharedLinkNotification(notificationId);
       await this.ext.tabs.create({ url: link.url });
     }
   }
@@ -1365,7 +1408,7 @@ class BackgroundService {
     }
     const seen = await this.storage.get('handledSharedLinkIds', []);
     const action = MySyncPolicy.decideSharedLinkAction(link, {
-      autoOpen: config.sharedLinkAutoOpen === true,
+      autoOpen: config.sharedLinkAutoOpen !== false,
       seen
     });
 
@@ -1406,6 +1449,13 @@ class BackgroundService {
       return;
     }
     await this.forgetSharedLinkNotification(notificationId);
+    if (String(notificationId).startsWith('mysync-shared-link:')) {
+      await this.storage.set('receivedSharedLinks',
+        MySyncPolicy.removeReceivedSharedLink(
+          await this.storage.get('receivedSharedLinks', []),
+          String(notificationId).slice('mysync-shared-link:'.length)));
+      await this.updateIconBadge();
+    }
     if (this.ext.notifications && typeof this.ext.notifications.clear === 'function') {
       try {
         await this.ext.notifications.clear(notificationId);
@@ -1461,6 +1511,12 @@ class BackgroundService {
         const ownId = config.deviceId || (await this.storage.getDeviceInfo())?.id;
         if (!evt.target_device_id || !ownId || evt.target_device_id === ownId) {
           await this.handleSharedLinkQueued(evt.link);
+        } else {
+          // Target id disagrees with our stored id (stale after a
+          // re-pair): the server addressed this stream, so trust the
+          // stored queue instead of dropping the link — pending is
+          // keyed by the token's device, which cannot be stale.
+          await this.fetchPendingSharedLinks('realtime-target-mismatch');
         }
       }
       return;
