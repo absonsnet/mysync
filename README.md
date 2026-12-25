@@ -1,23 +1,38 @@
 # MySync
 
-> Sync tabs, bookmarks, and browsing history across Chrome and Firefox with a
-> server you control.
+> **Chrome Sync, but cross-browser.** Sync tabs, bookmarks, and browsing
+> history between Chrome and Firefox — and send a link from one browser to
+> another, where it opens in a new tab — through a server you control.
+> No Google account, no Mozilla account, no third-party sync cloud.
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![Go Version](https://img.shields.io/badge/Go-1.25+-blue.svg)](https://golang.org)
 [![Node Version](https://img.shields.io/badge/Node-20+-green.svg)](https://nodejs.org)
 [![Docker](https://img.shields.io/badge/Docker-Ready-blue.svg)](https://www.docker.com/)
 
-MySync is a **Manifest V3** browser extension (Chrome + Firefox) and a small
-**Go server** with an embedded SQLite database. The extension is published on
-the Chrome Web Store and Firefox Add-ons (AMO); the server is self-hosted —
-you run it on your own machine/VPS, or use an instance someone you trust
-operates. There is no MySync cloud account and no third-party sync service:
-the extension only ever talks to the server URL you configure.
+**Install the extension:**
+[Chrome Web Store](https://chromewebstore.google.com/detail/mysync/madkfoojcgjaiblgnleeepodmoaofldh)
+·
+[Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/mysync/)
+— then either pair it with the public server at
+[mysync.absons.net](https://mysync.absons.net) or
+[self-host your own](#quick-start) in a few minutes.
 
-**Status:** in daily use and published in both stores. Current extension
-version is 1.3.0 (see [docs/CHANGELOG.md](docs/CHANGELOG.md)); server and extension
-share unified `vX.Y.Z` release tags. Data formats are stable within a major
+![MySync popup showing other devices' open tabs, grouped by device, with tab search and a Send this tab to device button](docs/images/01-extension-popup.png)
+
+MySync is a **Manifest V3** browser extension (Chrome + Firefox) and a small
+**Go server** with an embedded SQLite database. It brings the conveniences
+of Chrome Sync — your open tabs on every device, bookmarks and history in
+step, "send to your devices" — to a mixed Chrome/Firefox setup, without
+handing your browsing data to a browser vendor. The extension only ever
+talks to the server URL you configure: your own machine/VPS, or an
+instance someone you trust operates.
+
+**Status:** in daily use and published in both stores. Current versions:
+extension **1.5.2**, server **1.5.0** (see
+[docs/CHANGELOG.md](docs/CHANGELOG.md)); the two sides release independently
+(`ext-vX.Y.Z` / `server-vX.Y.Z` tags) and each keeps working with the
+previous version of the other. Data formats are stable within a major
 version; the server migrates its SQLite schema additively on startup.
 
 | Component | Supported |
@@ -30,6 +45,7 @@ version; the server migrates its SQLite schema additively on startup.
 ## Table of Contents
 
 - [Features](#features)
+- [Screenshots](#screenshots)
 - [Quick Start](#quick-start)
 - [Pairing Methods](#pairing-methods)
 - [Configuration Reference](#configuration-reference)
@@ -44,41 +60,80 @@ version; the server migrates its SQLite schema additively on startup.
 
 ## Features
 
+- **Send link to device** — the Chrome "send to your devices" experience,
+  across browsers: right-click any link or page in Chrome or Firefox
+  ("Send to device"), or use the popup's **Send this tab to device**
+  button, and the link **opens in a new tab on that device** as soon as it
+  is online — or when the browser is next opened if it was offline. Links
+  queue on your server for that device only (7-day expiry), so nothing is
+  lost to a dismissed notification; a "Received links" inbox in the popup
+  keeps a copy. Prefer click-to-open? Turn auto-open off in
+  Settings → Sync and get a notification instead.
+- **Tabs from every device, searchable** — the popup lists each paired
+  browser's open tabs grouped by device and window; search matches title
+  and URL across **all** devices (including this one) and auto-expands the
+  groups with matches. Click to open, or open a whole window at once.
 - **Tabs, bookmarks, and history sync** across Chrome and Firefox devices on
-  the same account.
-- **Real-time updates** — WebSocket (Chrome, via an offscreen document) or
-  Server-Sent Events (Firefox), with periodic polling as a fallback. Changes
-  on one device nudge the others to sync within seconds.
+  the same account, in real time — WebSocket (Chrome, via an offscreen
+  document) or Server-Sent Events (Firefox), with periodic polling as a
+  fallback. Changes on one device nudge the others to sync within seconds.
 - **Bookmark three-way merge** — conflicts settle per node against the last
   synced tree (add/add, delete-vs-edit, move, rename), with bulk-delete
   guards and a 30-day trash for sync-initiated deletions. Firefox's Bookmarks
   Menu round-trips through Chrome via slot tagging.
+- **Duplicate-bookmark cleanup** — the server account page finds exact
+  duplicates and same-URL copies filed in different folders, lets you pick
+  which copy to keep (or keep-first in bulk), saves a downloadable backup
+  of everything removed, and tombstones the removed copies so stale
+  browsers cannot resurrect them.
+- **Pairing that stays paired** — device tokens last ~10 years by default
+  (`TOKEN_TTL`), rotate automatically before expiry, and an
+  expired-but-not-revoked token heals on next use instead of silently
+  unpairing an idle browser. Pairing stays active until you unlink or
+  revoke the device.
 - **Device management** — list, rename, and revoke devices from the options
-  page; revocation disconnects the device in real time.
-- **Send link to device** — right-click a link/page ("Send to device") or
-  use the popup to queue it for one of your other paired devices. It is
-  stored on your server for that device only until delivered (7-day
-  expiry), arrives in real time when connected, and shows as a
-  notification to click — or opens automatically if you enable that in
-  options (off by default).
-- **Pairing without email** — CLI invite token for the first device, then
-  6-digit pairing codes generated from an already-paired device. Email
-  magic-link is available when the server has SMTP configured.
-- **Token rotation** — device tokens (~10-year default, `TOKEN_TTL`)
-  refresh automatically before expiry; rotation revokes the old token,
-  and an expired-but-not-revoked token heals on next use instead of
-  silently unpairing an idle browser.
+  page or the server account page; revocation disconnects the device in
+  real time.
+- **Pairing without a vendor account** — email magic-link when the server
+  has SMTP configured, a CLI invite token for the first device on a
+  self-hosted server, then 6-digit pairing codes generated from an
+  already-paired device.
 - **Privacy guards** — incognito/private tabs never sync; only http/https
   pages sync; favicons are never fetched from a third-party service; the
   extension requests host permission for exactly your server's origin at
-  pairing time, not for all websites.
-- **Quotas and rate limiting** — per-user storage cap and per-device /
-  per-IP request limits to keep a public instance from being abused.
+  pairing time, not for all websites. No analytics, ads, or trackers.
+- **Quotas and rate limiting** — per-user storage cap, device cap, and
+  per-device / per-IP request limits to keep a public instance from being
+  abused; optional invite-only registration for private instances.
+
+## Screenshots
+
+Extension settings — sync controls, including auto-open for received links:
+
+![MySync extension settings, Sync tab, with toggles for tab, bookmark and history sync and opening received links automatically](docs/images/02-extension-options.png)
+
+The server landing page (public instance shown; self-hosted looks the same):
+
+![MySync server landing page with links to the Chrome extension, Firefox add-on and account page](docs/images/03-server-landing.png)
+
+Duplicate-bookmark cleanup on the server account page:
+
+![Server account page for removing duplicate bookmarks, with exact duplicates and same-URL copies in different folders](docs/images/04-server-duplicate-bookmarks.png)
 
 ## Quick Start
 
-Local testing in a few minutes. You need Go 1.25+ (server) and Chrome 116+
-or Firefox 140+ (extension). Node is not required for this path.
+**Fastest path — public server:** install the extension from the
+[Chrome Web Store](https://chromewebstore.google.com/detail/mysync/madkfoojcgjaiblgnleeepodmoaofldh)
+or [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/mysync/),
+open Settings → **Connection**, set the server URL to
+`https://mysync.absons.net`, and pair by email magic-link. Add your other
+browsers with a pairing code (below). Note the
+[security model](#security-model): the instance operator can read synced
+data, so self-host if that matters to you.
+
+**Self-hosted / local testing** in a few minutes. You need Go 1.25+
+(server) and Chrome 116+ or Firefox 140+ (extension). Node is not required
+for this path.
 
 ### 1. Configure and run the server
 
@@ -138,7 +193,7 @@ the published AMO build or a signed package.)
 
 ### 3. Pair the browser
 
-Extension icon → **Open Settings** → **Setup** tab. Enter your server URL
+Extension icon → **Open Settings** → **Connection** tab. Enter your server URL
 (`http://localhost:8787` for the local server above), then use one of:
 
 - **Invite token** — paste the bootstrap token from the server banner.
@@ -156,7 +211,7 @@ reliable path.
 | Method | Best for | How it works |
 |---|---|---|
 | **Invite token (CLI)** | First device; no SMTP needed | Server operator runs `mysync-server invite --email you@example.com [--ttl 24h]`; the single-use token is pasted into the extension. The first-boot banner prints one automatically for `BOOTSTRAP_EMAIL`. |
-| **Pairing code** | Adding a browser when one is already paired | On the paired device: Setup → **Generate code (on this device)**. On the new browser: enter the 6-digit code and **Register with code**. Codes expire in 15 minutes, generating a new one revokes the previous, and redemption attempts are rate-limited. Codes can only be generated by an authenticated, already-paired device for its own account. |
+| **Pairing code** | Adding a browser when one is already paired | On the paired device: Connection → **Generate code (on this device)**. On the new browser: enter the 6-digit code and **Register with code**. Codes expire in 15 minutes, generating a new one revokes the previous, and redemption attempts are rate-limited. Codes can only be generated by an authenticated, already-paired device for its own account. |
 | **Email magic-link** | Hosted/public instances with SMTP | Enter your email; the server mails a single-use token (15-minute expiry) to paste into the extension. Opening the emailed link shows the token — it does not consume it. If SMTP is unset or still holds the `.env.example` placeholder values, the endpoint fails closed with `503` and returns no token; use an invite or pairing code instead. |
 | **Dev-mode magic-link** | Local testing only | `DEV_MODE=true` returns the token inline. Never on a public server. |
 
@@ -177,6 +232,8 @@ template.
 | `DEV_MODE` | `false` | **Local only.** Magic-link pairs any email instantly. Never enable publicly. |
 | `TRUST_PROXY` | `false` | Set `true` only behind a reverse proxy that appends `X-Forwarded-For` (see [docs/self-hosting.md](docs/self-hosting.md)) and where the server port is not directly reachable. Used for rate-limit client IPs and the localhost-only `/metrics` gate. |
 | `QUOTA_LIMIT_MB` | `100` | Per-user storage cap for synced history data. |
+| `REGISTRATION_MODE` | `open` | `open` lets anyone with an email address create an account via magic-link/invite. `invite` restricts new accounts to operator-minted invites (unknown emails get the same silent response, so account existence is not leaked). |
+| `MAX_DEVICES_PER_USER` | `50` | Cap on paired devices per account. |
 | `TOKEN_TTL` | `87600h` (~10 years) | Device token lifetime (Go duration). The extension rotates before expiry and heals an expired-but-not-revoked token; shorten only if you accept idle browsers needing that heal path. |
 | `MAX_BODY_BYTES` | `2097152` (2 MiB) | Largest accepted request body; larger uploads get `413`. Keep nginx `client_max_body_size` aligned. |
 | `RATE_LIMIT_PER_MINUTE` | `120` | Per-device cap on authenticated endpoints. Unauthenticated auth endpoints have their own fixed per-IP/per-email limits. |
