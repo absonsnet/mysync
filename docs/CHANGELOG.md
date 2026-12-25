@@ -5,7 +5,7 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
-## [Unreleased]
+## [Extension 1.5.1] — 2026-12-25
 
 - Fixed the options success toast stretching into a full-height dark
   box: two conflicting `.notification` rules (top/right from the base
