@@ -123,7 +123,9 @@ class PopupController {
       sendLinkBtn: document.getElementById('sendLinkBtn'),
       sendLinkChooser: document.getElementById('sendLinkChooser'),
       sendLinkHint: document.getElementById('sendLinkHint'),
-      sendLinkDevices: document.getElementById('sendLinkDevices')
+      sendLinkDevices: document.getElementById('sendLinkDevices'),
+      receivedLinksSection: document.getElementById('receivedLinksSection'),
+      receivedLinksList: document.getElementById('receivedLinksList')
     };
     this._historyItems = [];
     // Devices the user expanded in the non-search view. Searching
@@ -142,6 +144,11 @@ class PopupController {
       await this.loadConfiguration();
       this.shouldPingHeartbeat = true;
       await this.updateUI();
+      // Opening the popup is "show me what arrived": pull any links
+      // queued for this device (background may have been asleep when
+      // realtime fired), then render the inbox.
+      void this.refreshReceivedLinks().catch((e) =>
+        logger.warn('Received links refresh failed:', e));
       this.startPeriodicRefresh();
     } catch (error) {
       logger.error('Failed to initialize popup:', error);
@@ -294,6 +301,7 @@ class PopupController {
         this.showSetupSection();
       } else {
         this.hideSetupSection();
+        await this.renderReceivedLinks();
         await this.updateSyncInfo(status);
         await this.updateRemoteDevices(status);
         await this.updateQuotaInfo();
@@ -508,6 +516,83 @@ class PopupController {
         btn.disabled = false;
       }
     }
+  }
+
+  /** Ask the background to fetch queued links, then render the inbox. */
+  async refreshReceivedLinks() {
+    try {
+      await this.sendToBackground({ type: 'FETCH_SHARED_LINKS' });
+    } catch (e) {
+      // Background asleep: whatever is already in the inbox still shows.
+      logger.warn('Fetch shared links via background failed:', e);
+    }
+    await this.renderReceivedLinks();
+  }
+
+  async renderReceivedLinks() {
+    const section = this.elements.receivedLinksSection;
+    const list = this.elements.receivedLinksList;
+    if (!section || !list) {
+      return;
+    }
+    const inbox = MySyncPolicy.pruneReceivedSharedLinks(
+      await this.storage.get('receivedSharedLinks', []));
+    list.textContent = '';
+    section.style.display = inbox.length ? 'block' : 'none';
+    // Newest first in the popup; storage keeps oldest-first order.
+    for (const link of [...inbox].reverse()) {
+      const row = document.createElement('div');
+      row.className = 'received-link';
+      const main = document.createElement('button');
+      main.type = 'button';
+      main.className = 'received-link-main';
+      main.title = link.url;
+      const title = document.createElement('span');
+      title.className = 'received-link-title';
+      title.textContent = link.title || link.url;
+      const sub = document.createElement('span');
+      sub.className = 'received-link-sub';
+      sub.textContent = `From ${link.senderDeviceName} · ${link.url}`;
+      main.append(title, sub);
+      main.addEventListener('click', () => this.openReceivedLink(link));
+      const dismiss = document.createElement('button');
+      dismiss.type = 'button';
+      dismiss.className = 'received-link-dismiss';
+      dismiss.textContent = '×';
+      dismiss.title = 'Dismiss';
+      dismiss.setAttribute('aria-label', 'Dismiss received link');
+      dismiss.addEventListener('click', () => this.dismissReceivedLink(link));
+      row.append(main, dismiss);
+      list.appendChild(row);
+    }
+  }
+
+  async removeReceivedLink(link) {
+    await this.storage.set('receivedSharedLinks',
+      MySyncPolicy.removeReceivedSharedLink(
+        await this.storage.get('receivedSharedLinks', []), link.id));
+    try {
+      const sent = ext.runtime.sendMessage({ type: 'UPDATE_ICON_BADGE' });
+      if (sent && typeof sent.catch === 'function') {
+        sent.catch(() => {});
+      }
+    } catch (e) {
+      // Badge refreshes on the next background wake.
+    }
+    await this.renderReceivedLinks();
+  }
+
+  async openReceivedLink(link) {
+    if (!MySyncPolicy.isSyncableUrl(link.url)) {
+      await this.removeReceivedLink(link);
+      return;
+    }
+    await ext.tabs.create({ url: link.url });
+    await this.removeReceivedLink(link);
+  }
+
+  async dismissReceivedLink(link) {
+    await this.removeReceivedLink(link);
   }
 
   async updateSyncInfo(status) {
@@ -1586,6 +1671,9 @@ class PopupController {
     }
     this.elements.toastSuccessText.textContent = message;
     this.elements.toastSuccess.style.display = 'flex';
+    if (this.elements.errorSection) {
+      this.elements.errorSection.style.display = 'none';
+    }
     if (this.toastTimeout) {
       clearTimeout(this.toastTimeout);
     }

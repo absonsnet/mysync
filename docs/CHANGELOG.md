@@ -5,6 +5,26 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
+## [Unreleased]
+
+- Send-to-device now follows Chrome's behaviour: a received link
+  opens in a new tab automatically as soon as the target browser is
+  online, or when it is next opened if it was offline (queued links
+  are fetched on startup, heartbeat, manual sync, refresh, and popup
+  open). The Settings toggle now defaults on; turning it off switches
+  to a click-to-open notification. Previously the notification was
+  the only surface, so a suppressed or auto-dismissed notification
+  meant the link was acked and effectively lost — received links now
+  also wait in a "Received links" inbox in the popup with a badge
+  count until opened or dismissed, the notification stays until acted
+  on where the platform allows, and its click target is no longer
+  forgotten on system auto-dismiss. A realtime event whose target id
+  disagrees with the stored device id now falls back to the pending
+  fetch instead of dropping the link.
+- Popup result messages (share/sync success and errors) now overlay
+  the bottom of the popup as a pill instead of sitting in flow below
+  the device list, where seeing them needed a scroll.
+
 ## [Extension 1.5.1] — 2026-12-25
 
 - Fixed the options success toast stretching into a full-height dark

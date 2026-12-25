@@ -71,11 +71,12 @@
       historySyncEnabled: true,
       /**
        * Send-link-to-device: open received links in a tab immediately
-       * instead of showing a notification to click. Off by default —
-       * a link arriving from another device must not steal focus
-       * unless the user asked for exactly that.
+       * (Chrome send-to-device behaviour, the default). Turning it off
+       * switches to a click-to-open notification + popup inbox. An
+       * explicitly stored false is honoured; only the unset default
+       * changed.
        */
-      sharedLinkAutoOpen: false,
+      sharedLinkAutoOpen: true,
       /** auto | light | dark (options/popup theme). */
       theme: 'auto'
     };
@@ -444,6 +445,7 @@
       'cachedQuotaResponse',
       'cachedDevicesList',
       'handledSharedLinkIds',
+      'receivedSharedLinks',
       'sharedLinkNotificationUrls',
       'serverEpoch',
       'lastExtensionActivityAt',
@@ -610,6 +612,7 @@
       'cachedQuotaResponse',
       'cachedDevicesList',
       'handledSharedLinkIds',
+      'receivedSharedLinks',
       'sharedLinkNotificationUrls',
       'serverEpoch',
       'bookmarkLocalWinsMigrationNotice',
@@ -713,7 +716,7 @@
     ]);
     const arrayKeys = new Set([
       'tabSnapshot', 'queuedEvents', 'remoteTabs', 'errorLog', 'bookmarkTrash',
-      'handledSharedLinkIds'
+      'handledSharedLinkIds', 'receivedSharedLinks'
     ]);
     const numberKeys = new Set([
       'remoteTabsUpdated', 'lastExtensionActivityAt'

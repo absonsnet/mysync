@@ -756,7 +756,7 @@ class OptionsController {
     }
     if (this.elements.sharedLinkAutoOpen) {
       // Default off: only an explicit true enables auto-open.
-      this.elements.sharedLinkAutoOpen.checked = config.sharedLinkAutoOpen === true;
+      this.elements.sharedLinkAutoOpen.checked = config.sharedLinkAutoOpen !== false;
     }
     if (this.elements.bookmarkSyncEnabled) {
       this.elements.bookmarkSyncEnabled.checked = config.bookmarkSyncEnabled !== false;
@@ -1625,7 +1625,7 @@ class OptionsController {
         10
       ),
       enableRealtime: this.elements.enableRealtime?.checked ?? true,
-      sharedLinkAutoOpen: this.elements.sharedLinkAutoOpen?.checked ?? false
+      sharedLinkAutoOpen: this.elements.sharedLinkAutoOpen?.checked ?? true
     };
 
     // Keep the Bookmarks tab checkbox in sync with the Sync tab toggle

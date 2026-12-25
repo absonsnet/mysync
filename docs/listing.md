@@ -37,8 +37,9 @@ WHAT SYNCS
 • Real-time updates over WebSocket/SSE with polling fallback; changes on
   one device appear on the others within seconds.
 • Send a link to another of your devices from the right-click menu or
-  the popup; it arrives as a notification you click to open (or opens
-  automatically, if you turn that on).
+  the popup; it opens in a new tab there as soon as that browser is
+  online (or when it is next opened). Prefer a click-to-open
+  notification instead? Turn auto-open off in Settings.
 
 PRIVACY BY DESIGN
 
@@ -95,8 +96,8 @@ between their browsers via a user-configured server.
   menu on links and pages, listing the user's other paired devices.
   Only the clicked link/page URL is read, and only on click.
 - `notifications` — Tell the user a link arrived from another of their
-  paired devices (click opens it), and whether sending a link to a
-  device succeeded.
+  paired devices when auto-open is off (click opens it), and whether
+  sending a link to a device succeeded.
 - `offscreen` — Hold a persistent WebSocket to the user's configured
   server in an offscreen document so changes sync in real time; the MV3
   service worker cannot keep a socket open while idle. The document reads
