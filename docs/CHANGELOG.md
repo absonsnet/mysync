@@ -7,6 +7,13 @@ Changelog.
 
 ## [Unreleased]
 
+- Fixed the options success toast stretching into a full-height dark
+  box: two conflicting `.notification` rules (top/right from the base
+  stylesheet, bottom/centred from the UI-rebuild layer) applied at
+  once. Consolidated into a single bottom-centre pill rule
+  (`fit-content` width, capped at `min(90vw, 420px)`), with the
+  slide-in animation preserving the centring transform and the JS
+  showing it as `flex` to match. Popup toast display made consistent.
 - Fixed the popup showing "Server unreachable" / "Health check failed:
   Could not establish connection. Receiving end does not exist." on
   Firefox Android while Settings' test connection passed. That error

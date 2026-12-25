@@ -1561,40 +1561,51 @@ details.history-tree-tab .history-timeline-tree {
    Notification + overlay
    ------------------------------------------------------------------------- */
 
+/* Single toast rule: bottom-centre pill. Do not add a second
+   .notification rule in the override layer below — top+bottom or
+   left+right together stretch a fixed element across the viewport. */
 .notification {
   position: fixed;
-  top: var(--space-5);
-  right: var(--space-5);
-  z-index: 1100;
-  max-width: 360px;
-  padding: var(--space-3) var(--space-4);
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2000;
+  width: fit-content;
+  max-width: min(90vw, 420px);
+  height: auto;
+  padding: 11px 18px;
   background: var(--ink);
-  color: var(--bg-panel);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-md);
+  color: var(--bg);
+  border-radius: 11px;
+  box-shadow: 0 10px 30px rgba(0,0,0,.25);
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: 14px;
+  font-size: 13.5px;
+  font-weight: 600;
   animation: slideIn 0.2s ease-out;
 }
 .notification.success { background: var(--ok); color: #fff; }
 .notification.error { background: var(--danger); color: #fff; }
 .notification.warn { background: var(--warn); color: #fff; }
+.notification-message { min-width: 0; overflow-wrap: anywhere; }
 .notification-close {
-  background: transparent;
-  border: none;
+  background: none;
+  border: 0;
   color: inherit;
   opacity: 0.7;
-  font-size: 20px;
+  font-size: 16px;
   line-height: 1;
   cursor: pointer;
-  padding: 0 4px;
+  padding: 0 2px;
+  flex: none;
+  align-self: center;
 }
 .notification-close:hover { opacity: 1; }
 
 @keyframes slideIn {
-  from { opacity: 0; transform: translateY(-8px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; transform: translateX(-50%) translateY(8px); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0); }
 }
 
 .loading-overlay {
@@ -2148,10 +2159,6 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)!
 .auth-banner{border-radius:14px;border:1px solid var(--warn);background:var(--bg-panel);
   padding:16px 18px;margin-bottom:20px;grid-column:1/-1}
 .cache-notice{border-radius:10px}
-.notification{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);z-index:2000;
-  background:var(--ink);color:var(--bg);border-radius:11px;padding:11px 18px;font-size:13.5px;
-  font-weight:600;box-shadow:0 10px 30px rgba(0,0,0,.25);display:flex;gap:14px;align-items:center}
-.notification-close{background:none;border:0;color:inherit;font-size:16px;cursor:pointer}
 .quota-bar{height:8px;border-radius:99px;background:var(--bg-inset);overflow:hidden}
 .quota-fill{background:var(--accent);border-radius:99px;height:100%}
 .loading-message,.empty-message{text-align:center;color:var(--ink-muted);padding:22px 14px;
