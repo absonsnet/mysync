@@ -1585,7 +1585,7 @@ class PopupController {
       return;
     }
     this.elements.toastSuccessText.textContent = message;
-    this.elements.toastSuccess.style.display = 'block';
+    this.elements.toastSuccess.style.display = 'flex';
     if (this.toastTimeout) {
       clearTimeout(this.toastTimeout);
     }

@@ -3443,7 +3443,7 @@ class OptionsController {
   showNotification(message, durationMs = 4500) {
     if (!this.elements.notification) return;
     this.elements.notificationMessage.textContent = message;
-    this.elements.notification.style.display = 'block';
+    this.elements.notification.style.display = 'flex';
     if (this.notificationTimeout) {
       clearTimeout(this.notificationTimeout);
     }
