@@ -186,6 +186,8 @@
         lastSyncResult: result,
         lastServerVersion: this.lastServerVersion || 0,
         serverReachable: true,
+        consecutiveServerFailures: 0,
+        firstServerFailureAt: null,
         lastHeartbeatAt: this.lastSyncTime.toISOString(),
         lastServerError: null,
         authState: null,
@@ -193,6 +195,12 @@
         rateLimitedUntil: 0
       });
       this._persistedRateLimitUntil = 0;
+      // A successful sync is proof of life: clear any stale red badge
+      // without waiting for the next heartbeat or a manual test.
+      if (this.backgroundService &&
+          typeof this.backgroundService.updateIconBadge === 'function') {
+        void this.backgroundService.updateIconBadge();
+      }
 
       logger.log('Sync completed successfully:', result);
       return result;
@@ -221,16 +229,32 @@
         authState = null;
       }
       const prior = await this.storage.getSyncState();
+      const httpAnswered = !!(error && (error.statusCode || error.status || authState));
       const failureState = {
         lastServerError: authState && policy.authStateMessage
           ? policy.authStateMessage(authState)
           : (error && error.message) || 'Sync failed',
-        serverReachable: !!(error && (error.statusCode || error.status || authState)),
         lastHeartbeatAt: new Date().toISOString(),
         authState: staleAuthFailure
           ? null
           : authState || (prior && prior.authState) || null
       };
+      if (httpAnswered) {
+        // The server answered: reachable, failure counter reset.
+        failureState.serverReachable = true;
+        failureState.consecutiveServerFailures = 0;
+        failureState.firstServerFailureAt = null;
+      } else if (policy.noteServerFailure) {
+        // Network-level failure: damped. One transient blip (wake race,
+        // DNS, abort on suspend) must not persist unreachable/red badge;
+        // noteServerFailure flips the flag only after consecutive
+        // failures spanning the window (manual sync: immediately).
+        await policy.noteServerFailure(this.storage, failureState.lastServerError, {
+          immediate: options.manual === true
+        });
+      } else {
+        failureState.serverReachable = false;
+      }
       if (authState) {
         failureState.lastAuthFailureAt = new Date().toISOString();
       }
@@ -488,7 +512,7 @@
    * an authed call, healing an expired token once. Persists honest
    * syncState via MySyncPolicy.verifyServerAndAuth.
    */
-  async runHeartbeat() {
+  async runHeartbeat(options = {}) {
     const config = await this.storage.getConfig();
     if (!config.serverUrl) {
       return { ok: false, skipped: true };
@@ -496,7 +520,7 @@
     if (!policy.verifyServerAndAuth) {
       return { ok: false, skipped: true };
     }
-    const result = await policy.verifyServerAndAuth(this.storage, this.apiClient);
+    const result = await policy.verifyServerAndAuth(this.storage, this.apiClient, options);
     if (result.health) {
       await this.handleServerEpoch(result.health.server_epoch);
     }

@@ -713,6 +713,79 @@
     }
   }
 
+  // ------------------------------------------------------------------
+  // Transient-failure damping for the persisted reachable flag.
+  //
+  // A single network blip (background wake race, DNS hiccup, fetch
+  // abort while the worker is being suspended) used to persist
+  // serverReachable=false immediately, painting the red toolbar badge
+  // and "Server unreachable" until a manual test happened to clear
+  // it — even though the server was never down. Now a network failure
+  // only flips the persisted flag after consecutive failures spanning
+  // a real window; any success resets the counter. An explicit manual
+  // test (options.immediate) still records its verdict at once, and a
+  // real auth failure (revoked/expired/invalid) is never damped.
+  // ------------------------------------------------------------------
+
+  const SERVER_FAILURE_THRESHOLD = 3;
+  const SERVER_FAILURE_WINDOW_MS = 60000;
+
+  /**
+   * Record a network-level failure (no HTTP response). Returns the
+   * syncState fields written. serverReachable only becomes false once
+   * the threshold is met (or immediately for a manual test, or when
+   * it was already false); before that the previous reachable value
+   * stands and only the counter/error move.
+   */
+  async function noteServerFailure(storage, message, options = {}) {
+    const prior = (await storage.getSyncState()) || {};
+    const nowMs = typeof options.nowMs === 'number' ? options.nowMs : Date.now();
+    const count = (Number(prior.consecutiveServerFailures) || 0) + 1;
+    const firstAt = count > 1 && prior.firstServerFailureAt
+      ? prior.firstServerFailureAt
+      : nowMs;
+    const confirmed = options.immediate === true ||
+      prior.serverReachable === false ||
+      (count >= SERVER_FAILURE_THRESHOLD &&
+        nowMs - firstAt >= SERVER_FAILURE_WINDOW_MS);
+    const fields = {
+      consecutiveServerFailures: count,
+      firstServerFailureAt: firstAt,
+      lastServerError: message || 'Server unreachable',
+      lastHeartbeatAt: new Date(nowMs).toISOString()
+    };
+    if (confirmed) {
+      fields.serverReachable = false;
+    }
+    await storage.setSyncState(fields);
+    return { ...fields, confirmed };
+  }
+
+  /**
+   * Record a proven server success: reachable, counter reset. An
+   * authed success (options.authenticated) also clears any persisted
+   * auth failure; a health-only success leaves authState standing so
+   * a dead token is never masked by /healthz answering.
+   */
+  async function noteServerSuccess(storage, options = {}) {
+    const prior = (await storage.getSyncState()) || {};
+    const fields = {
+      serverReachable: true,
+      consecutiveServerFailures: 0,
+      firstServerFailureAt: null,
+      lastHeartbeatAt: new Date().toISOString()
+    };
+    if (options.authenticated || !prior.authState) {
+      fields.lastServerError = null;
+    }
+    if (options.authenticated) {
+      fields.authState = null;
+      fields.lastAuthFailureAt = null;
+    }
+    await storage.setSyncState(fields);
+    return fields;
+  }
+
   /** Force one heal/rotation attempt regardless of schedule/throttle. */
   async function healExpiredToken(storage, apiClient) {
     // Only called after a server expired verdict (or an expired-token
@@ -731,7 +804,7 @@
    * healthz success) and returns a result object; never throws for
    * network/auth failures.
    */
-  async function verifyServerAndAuth(storage, apiClient) {
+  async function verifyServerAndAuth(storage, apiClient, options = {}) {
     const config = await storage.getConfig();
     if (!config.serverUrl) {
       return { ok: false, skipped: true, reachable: false, authenticated: false };
@@ -743,18 +816,23 @@
       health = await apiClient.healthCheck();
     } catch (error) {
       const message = (error && error.message) || 'Server unreachable';
-      await storage.setSyncState({
-        serverReachable: false,
-        lastHeartbeatAt: now,
-        lastServerError: message
+      // Damped: one transient blip must not persist unreachable/badge.
+      // A manual test (options.immediate) records its verdict at once.
+      const noted = await noteServerFailure(storage, message, {
+        immediate: options.immediate === true
       });
-      return { ok: false, reachable: false, authenticated: false, error: message };
+      return {
+        ok: false, reachable: false, authenticated: false, error: message,
+        transient: !noted.confirmed
+      };
     }
 
     if (!config.deviceToken) {
       const prior = await storage.getSyncState();
       await storage.setSyncState({
         serverReachable: true,
+        consecutiveServerFailures: 0,
+        firstServerFailureAt: null,
         lastHeartbeatAt: now,
         // A revoked pairing stays explained until the user re-pairs.
         lastServerError: prior && prior.authState ? prior.lastServerError : null
@@ -803,6 +881,8 @@
             await attemptAuthed();
             await storage.setSyncState({
               serverReachable: true,
+              consecutiveServerFailures: 0,
+              firstServerFailureAt: null,
               lastHeartbeatAt: now,
               lastServerError: null,
               authState: null,
@@ -825,7 +905,7 @@
             }
             const message = (retryError && retryError.message) || 'Server error';
             await storage.setSyncState({
-              serverReachable: true, lastHeartbeatAt: now, lastServerError: message
+              serverReachable: true, consecutiveServerFailures: 0, firstServerFailureAt: null, lastHeartbeatAt: now, lastServerError: message
             });
             return { ok: false, reachable: true, authenticated: false, error: message, health };
           }
@@ -849,6 +929,8 @@
       const message = (error && error.message) || 'Server error';
       await storage.setSyncState({
         serverReachable: true,
+        consecutiveServerFailures: 0,
+        firstServerFailureAt: null,
         lastHeartbeatAt: now,
         lastServerError: message
       });
@@ -857,6 +939,8 @@
 
     await storage.setSyncState({
       serverReachable: true,
+      consecutiveServerFailures: 0,
+      firstServerFailureAt: null,
       lastHeartbeatAt: now,
       lastServerError: null,
       authState: null,
@@ -901,6 +985,10 @@
     clearAuthFailure,
     refreshTokenIfNeeded,
     healExpiredToken,
+    noteServerFailure,
+    noteServerSuccess,
+    SERVER_FAILURE_THRESHOLD,
+    SERVER_FAILURE_WINDOW_MS,
     verifyServerAndAuth
   };
 

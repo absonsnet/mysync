@@ -7,6 +7,17 @@ Changelog.
 
 ## [Unreleased]
 
+- Fixed the stale red toolbar badge / "Server unreachable" with an
+  empty device list while the server was fine: a single transient
+  network failure (background wake race, DNS blip, fetch abort on
+  suspend) persisted unreachable immediately and only a manual test
+  cleared it. Network failures are now damped — the persisted flag
+  flips only after consecutive failures spanning a minute (manual
+  tests still record their verdict at once, real auth failures are
+  never damped) — any successful sync/heartbeat clears the state and
+  badge immediately, the badge follows sync-state changes from any
+  context, and the popup paints cached devices immediately while it
+  revalidates in the background instead of waiting on the probe.
 - Popup and options headers no longer put the MySync logo on a blue
   tile; the folder icon (transparent outside the folder shape) now
   sits directly on the neutral header surface.

@@ -272,6 +272,8 @@
       syncEnabled: true,
       lastServerVersion: 0,
       serverReachable: null,
+      consecutiveServerFailures: 0,
+      firstServerFailureAt: null,
       lastHeartbeatAt: null,
       lastServerError: null,
       /** 'expired' | 'revoked' | 'invalid' | null — see MySyncPolicy. */

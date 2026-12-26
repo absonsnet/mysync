@@ -278,7 +278,16 @@ class BackgroundService {
     // the submenu follows the device list without another fetch.
     if (this.ext.storage && this.ext.storage.onChanged) {
       this.ext.storage.onChanged.addListener((changes, area) => {
-        if (area !== 'local' || !changes.cachedDevicesList) {
+        if (area !== 'local') {
+          return;
+        }
+        if (changes.syncState) {
+          // Any context proving/clearing server state (popup probe,
+          // options test, sync success) must move the toolbar badge
+          // at once, not at the next heartbeat.
+          void this.updateIconBadge();
+        }
+        if (!changes.cachedDevicesList) {
           return;
         }
         const devices = changes.cachedDevicesList.newValue &&
@@ -642,9 +651,9 @@ class BackgroundService {
             sendResponse({ success: false, error: 'Not paired' });
             break;
           }
-          await this.syncManager.runHeartbeat();
+          const health = await this.syncManager.runHeartbeat({ immediate: true });
           const status = await this.syncManager.getSyncStatus();
-          sendResponse({ success: true, status });
+          sendResponse({ success: true, status, health });
           break;
         }
 
