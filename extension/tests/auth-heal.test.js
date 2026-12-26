@@ -275,7 +275,10 @@ describe('verifyServerAndAuth', () => {
     expect(result).toMatchObject({ ok: false, reachable: false });
     const state = await storage.getSyncState();
     expect(state.authState).toBe('invalid');
-    expect(state.serverReachable).toBe(false);
+    // One transient healthz blip is damped: the persisted reachable
+    // flag (and red badge) must not flip on a single failure.
+    expect(state.serverReachable).toBe(true);
+    expect(state.consecutiveServerFailures).toBe(1);
   });
 
   test('expired heal failure reports expired, one refresh attempt only', async () => {
@@ -396,7 +399,7 @@ describe('performSync honest persistence', () => {
     expect(state.lastAuthFailureAt).toBeTruthy();
   });
 
-  test('network failure persists unreachable + error', async () => {
+  test('single network failure is damped, not persisted unreachable', async () => {
     const storage = await pairedStorage();
     await storage.setSyncState({ serverReachable: true, lastServerError: null });
     const apiClient = {
@@ -411,7 +414,8 @@ describe('performSync honest persistence', () => {
     const result = await manager.performSync();
     expect(result.error).toMatch(/Network error/);
     const state = await storage.getSyncState();
-    expect(state.serverReachable).toBe(false);
+    expect(state.serverReachable).toBe(true);
+    expect(state.consecutiveServerFailures).toBe(1);
     expect(state.lastServerError).toMatch(/Network error/);
     expect(state.authState).toBeNull();
   });
@@ -518,5 +522,109 @@ describe('storage reset authState', () => {
     });
     expect(result).toBeNull();
     expect((await storage.getSyncState()).authState).toBeNull();
+  });
+});
+
+describe('transient server-failure damping', () => {
+  test('consecutive failures spanning the window confirm unreachable', async () => {
+    const storage = await pairedStorage();
+    await storage.setSyncState({ serverReachable: true, lastServerError: null });
+    const t0 = Date.now();
+    await policy.noteServerFailure(storage, 'blip', { nowMs: t0 });
+    await policy.noteServerFailure(storage, 'blip', { nowMs: t0 + 30000 });
+    let state = await storage.getSyncState();
+    expect(state.serverReachable).toBe(true);
+    await policy.noteServerFailure(storage, 'down', { nowMs: t0 + 61000 });
+    state = await storage.getSyncState();
+    expect(state.serverReachable).toBe(false);
+    expect(state.consecutiveServerFailures).toBe(3);
+  });
+
+  test('rapid-fire failures inside the window stay damped', async () => {
+    const storage = await pairedStorage();
+    await storage.setSyncState({ serverReachable: true });
+    const t0 = Date.now();
+    for (let i = 0; i < 5; i++) {
+      await policy.noteServerFailure(storage, 'blip', { nowMs: t0 + i * 1000 });
+    }
+    expect((await storage.getSyncState()).serverReachable).toBe(true);
+  });
+
+  test('manual immediate failure records unreachable at once', async () => {
+    const storage = await pairedStorage();
+    await storage.setSyncState({ serverReachable: true });
+    await policy.noteServerFailure(storage, 'down', { immediate: true });
+    expect((await storage.getSyncState()).serverReachable).toBe(false);
+  });
+
+  test('transient failure then success clears counter and error', async () => {
+    const storage = await pairedStorage();
+    await storage.setSyncState({ serverReachable: false, lastServerError: 'down' });
+    const apiClient = {
+      configure: jest.fn(),
+      healthCheck: jest.fn(async () => ({ status: 'ok' })),
+      getDevices: jest.fn(async () => ({ devices: [] })),
+      refreshDeviceToken: jest.fn()
+    };
+    const result = await policy.verifyServerAndAuth(storage, apiClient);
+    expect(result.ok).toBe(true);
+    const state = await storage.getSyncState();
+    expect(state.serverReachable).toBe(true);
+    expect(state.consecutiveServerFailures).toBe(0);
+    expect(state.firstServerFailureAt).toBeNull();
+    expect(state.lastServerError).toBeNull();
+  });
+
+  test('health-only success keeps a real authState standing', async () => {
+    const storage = await pairedStorage();
+    await storage.setSyncState({
+      serverReachable: false,
+      authState: 'revoked',
+      lastServerError: policy.authStateMessage('revoked')
+    });
+    await policy.noteServerSuccess(storage);
+    const state = await storage.getSyncState();
+    expect(state.serverReachable).toBe(true);
+    expect(state.authState).toBe('revoked');
+    expect(state.lastServerError).toMatch(/pair/i);
+  });
+
+  test('sync success clears stale unreachable and updates badge', async () => {
+    const storage = await pairedStorage();
+    await storage.setSyncState({
+      serverReachable: false,
+      consecutiveServerFailures: 4,
+      lastServerError: 'Network error: down',
+      authState: null
+    });
+    const tabManager = {
+      getQueuedEvents: jest.fn(async () => []),
+      captureCurrentSnapshot: jest.fn(async () => [
+        { tabId: 1, url: 'https://example.com/', title: 'x', windowId: 1 }
+      ]),
+      removeUploadedEvents: jest.fn(async () => 0)
+    };
+    const backgroundService = {
+      storage,
+      tabManager,
+      updateIconBadge: jest.fn(async () => {}),
+      onTokenRefreshed: jest.fn()
+    };
+    const apiClient = {
+      configure: jest.fn(),
+      rateLimitRemainingMs: () => 0,
+      observedServerEpoch: 'epoch-1',
+      uploadSnapshot: jest.fn(async () => ({ server_version: 1 })),
+      getCurrentTabs: jest.fn(async () => ({ devices: [] }))
+    };
+    backgroundService.apiClient = apiClient;
+    const manager = new global.SyncManager(backgroundService);
+    const result = await manager.performSync();
+    expect(result.error).toBeUndefined();
+    const state = await storage.getSyncState();
+    expect(state.serverReachable).toBe(true);
+    expect(state.consecutiveServerFailures).toBe(0);
+    expect(state.lastServerError).toBeNull();
+    expect(backgroundService.updateIconBadge).toHaveBeenCalled();
   });
 });

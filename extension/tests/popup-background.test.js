@@ -224,3 +224,38 @@ describe('received-links inbox in the popup', () => {
     expect(await popup.storage.get('receivedSharedLinks', [])).toEqual([]);
   });
 });
+
+describe('popup cache-first render under a stale error state', () => {
+  test('cached devices paint before the probe resolves, then status recovers', async () => {
+    const popup = await pairedPopup(fakeApi());
+    await popup.storage.setRemoteTabs([{
+      device_id: 'device-2',
+      device_name: 'Desktop Firefox',
+      browser: 'firefox',
+      tabs: [{ url: 'https://example.com/', title: 'Example' }]
+    }]);
+    const order = [];
+    popup.hideSetupSection = jest.fn();
+    popup.showSetupSection = jest.fn();
+    popup.renderReceivedLinks = jest.fn(async () => {});
+    popup.updateSyncInfo = jest.fn(async () => {});
+    popup.updateQuotaInfo = jest.fn(async () => {});
+    popup.updateRemoteDevices = jest.fn(async (status) => {
+      order.push(status && status.serverReachable);
+    });
+    let releaseProbe;
+    popup.fetchSyncStatus = jest.fn(() => new Promise((resolve) => {
+      releaseProbe = () => resolve({
+        configured: true, serverReachable: true, authState: null
+      });
+    }));
+    const done = popup.updateUI();
+    // Let the cache-first paint run while the probe is still pending.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(order).toEqual([false]);
+    releaseProbe();
+    await done;
+    expect(order).toEqual([false, true]);
+    expect(popup.statuses[popup.statuses.length - 1].serverReachable).toBe(true);
+  });
+});

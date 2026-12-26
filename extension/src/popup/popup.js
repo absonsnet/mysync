@@ -227,6 +227,18 @@ class PopupController {
           return;
         }
         if (isOnlyHeartbeatSyncStateChange(changes.syncState)) {
+          // Reachability flipped (heartbeat/probe verdict): repaint the
+          // status pill/banner without a full re-render, so a recovered
+          // server never leaves a stale "unreachable" on screen.
+          const oldV = changes.syncState.oldValue || {};
+          const newV = changes.syncState.newValue || {};
+          if (oldV.serverReachable !== newV.serverReachable ||
+              oldV.authState !== newV.authState) {
+            this.localSyncStatus().then((status) => {
+              this.updateStatusIndicator(status);
+              this.updateAuthBanner(status);
+            }).catch(() => {});
+          }
           return;
         }
         this.updateUI().catch((e) => logger.warn('Popup updateUI (storage):', e));
@@ -294,6 +306,17 @@ class PopupController {
 
   async updateUI() {
     try {
+      // Paint cached devices/status immediately; the probe below then
+      // revalidates in the background and repaints. Waiting on the
+      // probe first left an empty list whenever it was slow/failing,
+      // even with a perfectly good cache on disk.
+      const cachedStatus = await this.localSyncStatus();
+      if (cachedStatus.configured) {
+        this.updateStatusIndicator(cachedStatus);
+        this.updateAuthBanner(cachedStatus);
+        this.hideSetupSection();
+        await this.updateRemoteDevices(cachedStatus);
+      }
       const status = await this.fetchSyncStatus();
       this.updateStatusIndicator(status);
       this.updateAuthBanner(status);
@@ -1236,10 +1259,13 @@ class PopupController {
             attemptedToken: directError.attemptedToken || cfg.deviceToken
           });
         } else {
-          await this.storage.setSyncState({
-            lastServerError: directError.message,
-            serverReachable: !!(directError.statusCode || directError.status)
-          });
+          if (directError.statusCode || directError.status) {
+            await MySyncPolicy.noteServerSuccess(this.storage);
+            await this.storage.setSyncState({ lastServerError: directError.message });
+          } else {
+            await MySyncPolicy.noteServerFailure(
+              this.storage, directError.message, { immediate: true });
+          }
         }
         await this.updateUI();
         this.showError('Sync failed: ' + (authState
@@ -1298,6 +1324,8 @@ class PopupController {
       },
       lastServerVersion,
       serverReachable: true,
+      consecutiveServerFailures: 0,
+      firstServerFailureAt: null,
       lastHeartbeatAt: new Date().toISOString(),
       lastServerError: null,
       authState: null,
@@ -1346,7 +1374,7 @@ class PopupController {
       const r = await this.sendToBackground({ type: 'PING_HEARTBEAT' });
       this.hideLoading();
       if (r?.success && r.status) {
-        this.presentHealthStatus(r.status);
+        this.presentHealthStatus(r.status, r.health || null);
       } else {
         this.showError('Health check did not return status');
       }
@@ -1433,10 +1461,13 @@ class PopupController {
             this.updateAuthBanner(status);
             this.showError(MySyncPolicy.authStateMessage(authState));
           } else {
-            await this.storage.setSyncState({
-              lastServerError: directError.message,
-              serverReachable: !!(directError.statusCode || directError.status)
-            });
+            if (directError.statusCode || directError.status) {
+              await MySyncPolicy.noteServerSuccess(this.storage);
+              await this.storage.setSyncState({ lastServerError: directError.message });
+            } else {
+              await MySyncPolicy.noteServerFailure(
+                this.storage, directError.message, { immediate: true });
+            }
             const status = await this.localSyncStatus();
             this.updateStatusIndicator(status);
             this.showError('Refresh failed: ' + directError.message);
