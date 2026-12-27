@@ -67,8 +67,8 @@ func TestCrossFolderDedupeEndToEnd(t *testing.T) {
 		t.Errorf("account page does not offer cross-folder choice: %.400q", body)
 	}
 
-	// Preview: folder paths, per-group radios with first copy checked by
-	// default, keep-all option, bulk keep-first control.
+	// Preview: folder paths, per-group radios with keep-all checked by
+	// default (applying without choosing removes nothing), bulk control.
 	status, _, body := doReq(t, "GET", server.URL+"/account/dedupe", nil, session)
 	if status != http.StatusOK {
 		t.Fatalf("preview status=%d", status)
@@ -78,9 +78,9 @@ func TestCrossFolderDedupeEndToEnd(t *testing.T) {
 		"Bookmarks bar / Archive / 2024",
 		"Bookmarks bar / News",
 		"Other bookmarks / Guides",
-		`name="keep_1" value="keep:b-archive" data-keep-first="1" checked`,
+		`name="keep_1" value="keep:b-archive" data-keep-first="1">`,
 		`name="keep_1" value="keep:b-news"`,
-		`name="keep_1" value="all"`,
+		`name="keep_1" value="all" checked`,
 		"Keep all copies",
 		`id="keep-first-all"`,
 		"Keep first copy of every group",

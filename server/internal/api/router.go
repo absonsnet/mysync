@@ -247,6 +247,9 @@ func (r *Router) setupRoutes() {
 	r.HandleFunc("/account/dedupe/apply", r.dedupeApply).Methods("POST")
 	r.HandleFunc("/account/dedupe/cross-folder/apply", r.crossFolderDedupeApply).Methods("POST")
 	r.HandleFunc("/account/dedupe/runs/{id}/download", r.dedupeRunDownload).Methods("GET")
+	r.HandleFunc("/account/dedupe/runs/{id}/restore", r.dedupeRestoreRun).Methods("POST")
+	r.HandleFunc("/account/dedupe/restore-all", r.dedupeRestoreAll).Methods("POST")
+	r.HandleFunc("/account/dedupe/restore-upload", r.dedupeRestoreUpload).Methods("POST")
 
 	// Account (authenticated)
 	acct := r.PathPrefix("/account").Subrouter()

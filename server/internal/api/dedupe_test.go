@@ -470,3 +470,91 @@ func TestValidateBookmarkNodesDepthCap(t *testing.T) {
 		t.Fatalf("shallow tree rejected: %s", errMsg)
 	}
 }
+
+func TestDedupeIdempotentDistinctSurviveRepeatedRuns(t *testing.T) {
+	nodes := []models.BookmarkNode{
+		folder("mysync-root-toolbar", "", "Toolbar", 0),
+		folder("mysync-root-other", "", "Other", 1),
+		folder("f1", "mysync-root-toolbar", "News", 0),
+		folder("f2", "mysync-root-other", "Reading", 0),
+		bookmark("b1", "f1", "Example", "https://example.com/", 0),
+		bookmark("b2", "f1", "Example", "https://example.com", 1), // exact dup
+		bookmark("b3", "f1", "Example A", "https://example.com/a", 2),
+		bookmark("b4", "f1", "Example B", "https://example.com/b", 3),
+		bookmark("b5", "f2", "Example", "https://example.com/", 0), // Tier B
+		bookmark("b6", "f1", "Query 1", "https://example.com/?q=1", 4),
+		bookmark("b7", "f1", "Query 2", "https://example.com/?q=2", 5),
+	}
+	plan := planDedupe(nodes)
+	if len(plan.RemovedNodes) != 1 || plan.RemovedNodes[0].ID != "b2" {
+		t.Fatalf("first plan removed %+v, want only b2", plan.RemovedNodes)
+	}
+	var survivors []models.BookmarkNode
+	for _, n := range nodes {
+		if !plan.RemovedIDs[n.ID] {
+			survivors = append(survivors, n)
+		}
+	}
+	// Second and third runs find zero exact duplicates; distinct
+	// bookmarks (different path/query/folder) all survive.
+	for run := 2; run <= 3; run++ {
+		again := planDedupe(survivors)
+		if len(again.RemovedNodes) != 0 {
+			t.Fatalf("run %d removed %+v, want zero (idempotent)", run, again.RemovedNodes)
+		}
+	}
+	if len(survivors) != len(nodes)-1 {
+		t.Fatalf("survivors %d, want %d", len(survivors), len(nodes)-1)
+	}
+}
+
+func TestStripReintroducedExactDuplicates(t *testing.T) {
+	nodes := []models.BookmarkNode{
+		folder("mysync-root-toolbar", "", "Toolbar", 0),
+		bookmark("b1", "mysync-root-toolbar", "Example", "https://example.com/", 0),
+		bookmark("b9", "mysync-root-toolbar", "Example", "https://example.com", 1), // new id reintroduction
+		bookmark("b3", "mysync-root-toolbar", "Other", "https://other.example/", 2),
+	}
+	kept, stripped := stripReintroducedExactDuplicates(nodes, map[string]bool{
+		"mysync-root-toolbar": true, "b1": true, "b3": true,
+	})
+	if len(stripped) != 1 || stripped[0] != "b9" {
+		t.Fatalf("stripped %v, want [b9]", stripped)
+	}
+	if len(kept) != 3 {
+		t.Fatalf("kept %d, want 3", len(kept))
+	}
+	// All copies new: intentional duplicates created together survive.
+	_, stripped = stripReintroducedExactDuplicates(nodes, map[string]bool{})
+	if len(stripped) != 0 {
+		t.Fatalf("all-new stripped %v, want none", stripped)
+	}
+	// Both copies already server-side: pre-existing duplicates survive.
+	_, stripped = stripReintroducedExactDuplicates(nodes, map[string]bool{
+		"mysync-root-toolbar": true, "b1": true, "b9": true, "b3": true,
+	})
+	if len(stripped) != 0 {
+		t.Fatalf("pre-existing stripped %v, want none", stripped)
+	}
+}
+
+func TestCrossFolderApplyAllBeyondCap(t *testing.T) {
+	nodes := []models.BookmarkNode{
+		folder("mysync-root-toolbar", "", "Toolbar", 0),
+		folder("mysync-root-other", "", "Other", 1),
+	}
+	for i := 0; i < 150; i++ {
+		u := fmt.Sprintf("https://example.com/%d", i)
+		nodes = append(nodes,
+			bookmark(fmt.Sprintf("a%d", i), "mysync-root-toolbar", "T", u, i),
+			bookmark(fmt.Sprintf("b%d", i), "mysync-root-other", "T", u, i))
+	}
+	plan := planDedupe(nodes)
+	if len(plan.TierB) != 150 {
+		t.Fatalf("TierB %d, want 150", len(plan.TierB))
+	}
+	cross := planCrossFolderRemoval(nodes, plan, defaultCrossSelections(plan, len(plan.TierB)))
+	if cross.Bookmarks != 150 {
+		t.Fatalf("apply-all removed %d copies, want 150 (one per group)", cross.Bookmarks)
+	}
+}

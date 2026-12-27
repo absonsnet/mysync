@@ -671,7 +671,8 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, nodes []models.BookmarkNode
 	} else {
 		b.WriteString(`<p class="note">These may be intentional, so nothing here is ` +
 			`removed unless you apply this section. For each URL, choose the copy ` +
-			`to keep — the first copy is selected by default — or keep them all. ` +
+			`to keep. "Keep all copies" is selected by default, so applying ` +
+			`without choosing removes nothing. ` +
 			`Folders left empty by a removal are removed too (root folders never are).</p>`)
 		if len(plan.RemovedNodes) > 0 {
 			b.WriteString(`<p class="note">Tip: remove the exact duplicates above ` +
@@ -679,7 +680,8 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, nodes []models.BookmarkNode
 				`would remain after that.</p>`)
 		}
 		defaultPlan := planCrossFolderRemoval(nodes, plan, defaultCrossSelections(plan, dedupeListCap))
-		shownSelections := defaultCrossSelections(plan, dedupeListCap)
+		allPlan := planCrossFolderRemoval(nodes, plan, defaultCrossSelections(plan, len(plan.TierB)))
+		shownSelections := map[int]string{}
 		forceConfirm := false
 		if cross != nil {
 			for i, sel := range cross.selections {
@@ -689,12 +691,12 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, nodes []models.BookmarkNode
 		}
 		shownPlan := planCrossFolderRemoval(nodes, plan, shownSelections)
 		fmt.Fprintf(&b, `<p class="note">Keeping the first copy of every group `+
-			`shown would remove <strong>%d %s</strong> and %d %s left `+
+			`shown (use the button below) would remove <strong>%d %s</strong> and %d %s left `+
 			`empty, out of %d nodes.</p>`,
 			defaultPlan.Bookmarks, plural(defaultPlan.Bookmarks, "copy", "copies"),
 			defaultPlan.EmptyFolders, plural(defaultPlan.EmptyFolders, "folder", "folders"),
 			plan.TotalNodes)
-		if defaultPlan.NeedsExtraConfirm || shownPlan.NeedsExtraConfirm || forceConfirm {
+		if defaultPlan.NeedsExtraConfirm || allPlan.NeedsExtraConfirm || shownPlan.NeedsExtraConfirm || forceConfirm {
 			b.WriteString(`<div class="alert">Removing the copies you do not keep ` +
 				`here can remove more than half of your bookmark tree. Check the ` +
 				`groups below, then confirm explicitly at the end of this section. ` +
@@ -725,8 +727,6 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, nodes []models.BookmarkNode
 					if selected == n.ID {
 						checked = " checked"
 					}
-				} else if j == 0 {
-					checked = " checked"
 				}
 				first := ""
 				if j == 0 {
@@ -740,7 +740,7 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, nodes []models.BookmarkNode
 					html.EscapeString(n.FolderPath))
 			}
 			keepAllChecked := ""
-			if hasSelection && selected == keepAllSelection {
+			if !hasSelection || selected == keepAllSelection {
 				keepAllChecked = " checked"
 			}
 			fmt.Fprintf(&b, `<label class="choice"><input type="radio" `+
@@ -748,7 +748,7 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, nodes []models.BookmarkNode
 				i, keepAllSelection, keepAllChecked)
 			b.WriteString(`</div></div>`)
 		}
-		if defaultPlan.NeedsExtraConfirm || shownPlan.NeedsExtraConfirm || forceConfirm {
+		if defaultPlan.NeedsExtraConfirm || allPlan.NeedsExtraConfirm || shownPlan.NeedsExtraConfirm || forceConfirm {
 			b.WriteString(`<label class="field"><input type="checkbox" ` +
 				`name="confirm_massive" value="yes" required> ` +
 				`I checked the groups above and want to remove the copies I did ` +
@@ -758,9 +758,12 @@ func (r *Router) dedupePreviewBody(plan *dedupePlan, nodes []models.BookmarkNode
 				`<input type="text" name="confirm_text" autocomplete="off" required ` +
 				`placeholder="REMOVE"></label>`)
 		}
-		b.WriteString(`<div class="actions"><button class="btn" type="submit">` +
-			`Remove copies I did not keep</button></div></form>` +
-			`<p class="note">A backup of everything removed is saved on this ` +
+		fmt.Fprintf(&b, `<div class="actions"><button class="btn" type="submit">`+
+			`Remove copies I did not keep</button>`+
+			`<button class="btn secondary" type="submit" name="apply_all_keep_first" value="1">`+
+			`Keep first copy of ALL %d groups and remove the rest (%d copies)</button></div></form>`,
+			len(plan.TierB), allPlan.Bookmarks)
+		b.WriteString(`<p class="note">A backup of everything removed is saved on this ` +
 			`server and downloadable from your account page. Your browsers will ` +
 			`drop the removed copies on their next sync.</p>` +
 			`<script>document.getElementById('keep-first-all')` +
@@ -1003,6 +1006,11 @@ func (r *Router) crossFolderDedupeApply(w http.ResponseWriter, req *http.Request
 	}
 	defer ctx.tx.Rollback()
 	selections := limitCrossSelections(parseCrossSelections(req), dedupeListCap)
+	if req.FormValue("apply_all_keep_first") == "1" {
+		// Explicit bulk action: every Tier B group, not just the 100
+		// shown, so repeated applies are never needed to finish.
+		selections = defaultCrossSelections(ctx.plan, len(ctx.plan.TierB))
+	}
 	cross := planCrossFolderRemoval(ctx.nodes, ctx.plan, selections)
 	if len(cross.RemovedNodes) == 0 {
 		http.Redirect(w, req, "/account?msg=cross-dedupe-none", http.StatusSeeOther)
@@ -1074,6 +1082,308 @@ func (r *Router) dedupeRunDownload(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	fmt.Fprint(w, backup)
+}
+
+// stripReintroducedExactDuplicates drops exact-duplicate copies that
+// arrive under brand-new ids while an identical copy already exists on
+// the server. Tombstones only know ids, so a fresh profile (or a device
+// whose id maps were lost) could re-upload the same bookmark under a
+// new UUID after every dedupe, and the preview would find "more
+// duplicates" forever. Copies that already exist server-side are never
+// stripped, so pre-existing intentional duplicates survive; only the
+// newly-minted reintroduction goes. Stripped ids are returned so the
+// caller can tombstone them and the client sweeps its local copy.
+func stripReintroducedExactDuplicates(nodes []models.BookmarkNode, existingIDs map[string]bool) ([]models.BookmarkNode, []string) {
+	plan := planDedupe(nodes)
+	if len(plan.RemovedNodes) == 0 {
+		return nodes, nil
+	}
+	// A group is only stripped when its survivor already exists on the
+	// server; if every copy is new, the client created them together
+	// and they may be intentional.
+	strip := map[string]bool{}
+	for _, g := range plan.Groups {
+		if !existingIDs[g.SurvivorID] {
+			continue
+		}
+		for _, dup := range g.Removed {
+			if !existingIDs[dup.ID] {
+				strip[dup.ID] = true
+			}
+		}
+	}
+	if len(strip) == 0 {
+		return nodes, nil
+	}
+	// Folder duplicates: descendants of a stripped folder go too, but
+	// only when they are themselves new.
+	children := map[string][]string{}
+	for _, n := range nodes {
+		children[nodeParent(n)] = append(children[nodeParent(n)], n.ID)
+	}
+	queue := make([]string, 0, len(strip))
+	for id := range strip {
+		queue = append(queue, id)
+	}
+	for len(queue) > 0 {
+		cur := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		for _, kid := range children[cur] {
+			if !strip[kid] && !existingIDs[kid] {
+				strip[kid] = true
+				queue = append(queue, kid)
+			}
+		}
+	}
+	kept := make([]models.BookmarkNode, 0, len(nodes))
+	var stripped []string
+	for _, n := range nodes {
+		if strip[n.ID] {
+			stripped = append(stripped, n.ID)
+			continue
+		}
+		kept = append(kept, n)
+	}
+	sort.Strings(stripped)
+	return kept, stripped
+}
+
+// --- Restore from dedupe backup ---
+//
+// Every dedupe run backs up exactly what it removed. Restore re-inserts
+// those nodes under their original ids and clears their tombstones, so
+// an over-aggressive cleanup is reversible from the account page. Nodes
+// already present are skipped; a node whose parent is neither present
+// nor in the backup is reparented to Other Bookmarks (or top level) so
+// nothing restored is orphaned.
+
+type dedupeBackup struct {
+	Removed []models.BookmarkNode `json:"removed"`
+}
+
+func (r *Router) restoreRemovedNodes(userID string, removed []models.BookmarkNode) (int, error) {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	existingNodes, err := r.loadBookmarkNodes(tx, userID)
+	if err != nil {
+		return 0, err
+	}
+	present := map[string]bool{}
+	for _, n := range existingNodes {
+		present[n.ID] = true
+	}
+	// Dedupe the backup itself (restore-all unions many runs).
+	byID := map[string]models.BookmarkNode{}
+	for _, n := range removed {
+		if n.ID == "" || present[n.ID] {
+			continue
+		}
+		if u := nodeURL(n); u != "" && !isSyncableURL(u) {
+			continue
+		}
+		byID[n.ID] = n
+	}
+	restored := 0
+	// Parent-first: repeat until no progress, then reparent the rest.
+	for len(byID) > 0 {
+		progress := false
+		for id, n := range byID {
+			parent := nodeParent(n)
+			if parent != "" && !present[parent] {
+				continue
+			}
+			var parentArg, urlArg any
+			if parent != "" {
+				parentArg = parent
+			}
+			if u := nodeURL(n); u != "" {
+				urlArg = u
+			}
+			if _, err := tx.Exec(
+				`INSERT OR IGNORE INTO bookmark_nodes (id, user_id, parent_id, title, url, position)
+				 VALUES (?, ?, ?, ?, ?, ?)`,
+				id, userID, parentArg, n.Title, urlArg, n.Position,
+			); err != nil {
+				return 0, err
+			}
+			if _, err := tx.Exec(
+				`DELETE FROM bookmark_tombstones WHERE user_id = ? AND node_id = ?`,
+				userID, id,
+			); err != nil {
+				return 0, err
+			}
+			present[id] = true
+			delete(byID, id)
+			restored++
+			progress = true
+		}
+		if !progress {
+			// Parents missing everywhere: attach to Other Bookmarks if
+			// it exists, else top level, rather than losing the node.
+			fallback := ""
+			if present["mysync-root-other"] {
+				fallback = "mysync-root-other"
+			}
+			for id, n := range byID {
+				var parentArg, urlArg any
+				if fallback != "" && id != fallback {
+					parentArg = fallback
+				}
+				if u := nodeURL(n); u != "" {
+					urlArg = u
+				}
+				if _, err := tx.Exec(
+					`INSERT OR IGNORE INTO bookmark_nodes (id, user_id, parent_id, title, url, position)
+					 VALUES (?, ?, ?, ?, ?, ?)`,
+					id, userID, parentArg, n.Title, urlArg, n.Position,
+				); err != nil {
+					return 0, err
+				}
+				if _, err := tx.Exec(
+					`DELETE FROM bookmark_tombstones WHERE user_id = ? AND node_id = ?`,
+					userID, id,
+				); err != nil {
+					return 0, err
+				}
+				present[id] = true
+				restored++
+			}
+			break
+		}
+	}
+	if restored == 0 {
+		return 0, tx.Commit()
+	}
+	version, err := r.loadBookmarkVersion(tx, userID)
+	if err != nil {
+		return 0, err
+	}
+	newVersion := version + 1
+	if _, err := tx.Exec(
+		`INSERT OR IGNORE INTO bookmark_state (user_id, version) VALUES (?, 0)`, userID,
+	); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(
+		`UPDATE bookmark_state SET version = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
+		newVersion, userID,
+	); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	r.notifyUser(userID, fmt.Sprintf(
+		`{"type":"bookmark_change","device_id":"account-page","version":%d}`, newVersion))
+	return restored, nil
+}
+
+func (r *Router) dedupeRestoreRun(w http.ResponseWriter, req *http.Request) {
+	userID, sessionToken, ok := r.requireWebSession(w, req)
+	if !ok {
+		return
+	}
+	if !checkSessionCSRF(req, sessionToken) {
+		writePage(w, http.StatusForbidden, "MySync — forbidden", errorBody("Your session form expired. Go back and try again."))
+		return
+	}
+	var backupJSON string
+	err := r.db.QueryRow(
+		`SELECT backup_json FROM dedupe_runs WHERE id = ? AND user_id = ?`,
+		mux.Vars(req)["id"], userID,
+	).Scan(&backupJSON)
+	if err == sql.ErrNoRows {
+		writePage(w, http.StatusNotFound, "MySync — not found", errorBody("That dedupe backup does not exist."))
+		return
+	}
+	if err != nil {
+		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong."))
+		return
+	}
+	var backup dedupeBackup
+	if err := json.Unmarshal([]byte(backupJSON), &backup); err != nil {
+		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("That backup could not be read."))
+		return
+	}
+	if _, err := r.restoreRemovedNodes(userID, backup.Removed); err != nil {
+		log.Printf("dedupe restore: %v", err)
+		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Restore failed. Nothing was changed."))
+		return
+	}
+	http.Redirect(w, req, "/account?msg=dedupe-restored", http.StatusSeeOther)
+}
+
+// dedupeRestoreAll restores the union of every backup run for the user —
+// the recovery path after repeated dedupe runs removed too much.
+func (r *Router) dedupeRestoreAll(w http.ResponseWriter, req *http.Request) {
+	userID, sessionToken, ok := r.requireWebSession(w, req)
+	if !ok {
+		return
+	}
+	if !checkSessionCSRF(req, sessionToken) {
+		writePage(w, http.StatusForbidden, "MySync — forbidden", errorBody("Your session form expired. Go back and try again."))
+		return
+	}
+	rows, err := r.db.Query(
+		`SELECT backup_json FROM dedupe_runs WHERE user_id = ? ORDER BY created_at ASC`, userID)
+	if err != nil {
+		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Something went wrong."))
+		return
+	}
+	defer rows.Close()
+	var removed []models.BookmarkNode
+	for rows.Next() {
+		var backupJSON string
+		if err := rows.Scan(&backupJSON); err != nil {
+			continue
+		}
+		var backup dedupeBackup
+		if err := json.Unmarshal([]byte(backupJSON), &backup); err == nil {
+			removed = append(removed, backup.Removed...)
+		}
+	}
+	if _, err := r.restoreRemovedNodes(userID, removed); err != nil {
+		log.Printf("dedupe restore all: %v", err)
+		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Restore failed. Nothing was changed."))
+		return
+	}
+	http.Redirect(w, req, "/account?msg=dedupe-restored", http.StatusSeeOther)
+}
+
+// dedupeRestoreUpload restores from a downloaded backup JSON file.
+func (r *Router) dedupeRestoreUpload(w http.ResponseWriter, req *http.Request) {
+	userID, sessionToken, ok := r.requireWebSession(w, req)
+	if !ok {
+		return
+	}
+	if err := req.ParseMultipartForm(32 << 20); err != nil {
+		writePage(w, http.StatusBadRequest, "MySync — error", errorBody("That upload could not be read."))
+		return
+	}
+	if !checkSessionCSRF(req, sessionToken) {
+		writePage(w, http.StatusForbidden, "MySync — forbidden", errorBody("Your session form expired. Go back and try again."))
+		return
+	}
+	file, _, err := req.FormFile("backup")
+	if err != nil {
+		writePage(w, http.StatusBadRequest, "MySync — error", errorBody("Choose a backup JSON file first."))
+		return
+	}
+	defer file.Close()
+	var backup dedupeBackup
+	if err := json.NewDecoder(file).Decode(&backup); err != nil || len(backup.Removed) == 0 {
+		writePage(w, http.StatusBadRequest, "MySync — error", errorBody("That file is not a MySync dedupe backup."))
+		return
+	}
+	if _, err := r.restoreRemovedNodes(userID, backup.Removed); err != nil {
+		log.Printf("dedupe restore upload: %v", err)
+		writePage(w, http.StatusInternalServerError, "MySync — error", errorBody("Restore failed. Nothing was changed."))
+		return
+	}
+	http.Redirect(w, req, "/account?msg=dedupe-restored", http.StatusSeeOther)
 }
 
 // loadBookmarkTree reads version + nodes in one transaction.

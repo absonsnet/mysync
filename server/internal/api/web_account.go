@@ -169,6 +169,7 @@ func noticeHTML(msg string) string {
 		"dedupe-done":          "Duplicates removed. Your browsers will drop their copies on the next sync, and a backup of what was removed is listed below.",
 		"dedupe-none":          "No exact duplicates to remove.",
 		"cross-dedupe-done":    "Copies you did not keep were removed. Your browsers will drop their copies on the next sync, and a backup of what was removed is listed below.",
+		"dedupe-restored":      "Backup restored. Your browsers will pick the restored bookmarks up on their next sync.",
 		"cross-dedupe-none":    "Nothing was removed: every group was set to keep all copies, or no choice matched the current bookmarks.",
 		"changed":              "Your bookmarks changed since that preview, so nothing was removed. Review the updated list below.",
 		"confirm-needed":       "Nothing was removed: removing more than half the tree needs the checkbox and typed confirmation in the exact-duplicates section.",
@@ -484,14 +485,25 @@ func (r *Router) accountPage(w http.ResponseWriter, req *http.Request) {
 	if len(runs) > 0 {
 		b.WriteString(`<h2>Dedupe backups</h2>`)
 		b.WriteString(`<p class="note">Everything a dedupe run removed, as JSON. ` +
-			`The extension trash can't capture server-side removals, so keep ` +
-			`these if you might want the nodes back.</p>`)
+			`Restore puts a run's nodes back exactly as they were. ` +
+			`If repeated dedupe runs removed too much, restore all backups ` +
+			`to bring everything back, then review duplicates once.</p>` +
+			`<form method="post" action="/account/dedupe/restore-all" class="actions">` +
+			`<input type="hidden" name="csrf" value="` + html.EscapeString(csrf) + `">` +
+			`<button class="btn" type="submit">Restore ALL dedupe backups</button></form>` +
+			`<form method="post" action="/account/dedupe/restore-upload" enctype="multipart/form-data" class="actions">` +
+			`<input type="hidden" name="csrf" value="` + html.EscapeString(csrf) + `">` +
+			`<input type="file" name="backup" accept="application/json,.json" required>` +
+			`<button class="btn secondary" type="submit">Restore from backup file</button></form>`)
 		for _, run := range runs {
 			fmt.Fprintf(&b, `<div class="row"><div><strong>%s</strong><br>`+
 				`<span class="note">%d nodes removed</span></div>`+
-				`<a class="btn secondary small" href="/account/dedupe/runs/%s/download">Download JSON</a></div>`,
+				`<a class="btn secondary small" href="/account/dedupe/runs/%s/download">Download JSON</a>`+
+				`<form method="post" action="/account/dedupe/runs/%s/restore">`+
+				`<input type="hidden" name="csrf" value="%s">`+
+				`<button class="btn small" type="submit">Restore</button></form></div>`,
 				html.EscapeString(run.CreatedAt.UTC().Format("2 Jan 2006, 15:04 UTC")),
-				run.RemovedCount, html.EscapeString(run.ID))
+				run.RemovedCount, html.EscapeString(run.ID), html.EscapeString(run.ID), html.EscapeString(csrf))
 		}
 	}
 
