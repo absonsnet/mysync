@@ -258,6 +258,7 @@ template.
 | `MAX_BODY_BYTES` | `2097152` (2 MiB) | Largest accepted request body; larger uploads get `413`. Keep nginx `client_max_body_size` aligned. |
 | `RATE_LIMIT_PER_MINUTE` | `120` | Per-device cap on authenticated endpoints. Unauthenticated auth endpoints have their own fixed per-IP/per-email limits. |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_FROM` | port `587`, from `noreply@localhost` | Only needed for email magic-link. Placeholder values from `.env.example` are detected and treated as "not configured" (magic-link fails closed with `503`). |
+| `SMTP_TLS` | `auto` | How the SMTP connection is secured: `auto` (STARTTLS when advertised), `starttls` (require STARTTLS, fail if not advertised), `implicit` (TLS from the first byte, port-465 style — for providers without STARTTLS; set `SMTP_PORT=465`), or `none` (plaintext, explicit opt-in for trusted local networks only; credentials cross the network readable). Certificates are verified against `SMTP_HOST` in every TLS mode. |
 
 ## Production Deployment
 

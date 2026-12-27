@@ -13,7 +13,7 @@ func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
 		"SERVER_ADDRESS", "DATABASE_URL", "DOMAIN",
-		"SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM",
+		"SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM", "SMTP_TLS",
 		"JWT_SECRET", "QUOTA_LIMIT_MB", "TOKEN_TTL", "ALLOWED_ORIGINS",
 		"DEV_MODE", "TRUST_PROXY", "MAX_BODY_BYTES", "RATE_LIMIT_PER_MINUTE",
 		"BOOTSTRAP_EMAIL",
@@ -57,6 +57,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.SMTPPort != 587 || cfg.SMTPFrom != "noreply@localhost" {
 		t.Errorf("SMTPPort=%d SMTPFrom=%q, want 587/noreply@localhost", cfg.SMTPPort, cfg.SMTPFrom)
+	}
+	if cfg.SMTPTLS != "auto" {
+		t.Errorf("SMTPTLS=%q, want auto", cfg.SMTPTLS)
 	}
 	if cfg.BootstrapEmail != "admin@localhost" {
 		t.Errorf("BootstrapEmail=%q, want admin@localhost", cfg.BootstrapEmail)
@@ -254,5 +257,34 @@ func TestCredentialEmailConfigured(t *testing.T) {
 				t.Errorf("CredentialEmailConfigured with %s = true, want false (fail closed)", tc.name)
 			}
 		})
+	}
+}
+
+func TestSMTPTLSModes(t *testing.T) {
+	for _, mode := range []string{"auto", "starttls", "implicit", "none"} {
+		clearEnv(t)
+		t.Setenv("JWT_SECRET", strings.Repeat("s", 40))
+		t.Setenv("SMTP_TLS", " "+strings.ToUpper(mode)+" ")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load SMTP_TLS=%s: %v", mode, err)
+		}
+		if cfg.SMTPTLS != mode {
+			t.Errorf("SMTPTLS=%q, want %q (normalised)", cfg.SMTPTLS, mode)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate SMTP_TLS=%s: %v", mode, err)
+		}
+	}
+
+	clearEnv(t)
+	t.Setenv("JWT_SECRET", strings.Repeat("s", 40))
+	t.Setenv("SMTP_TLS", "sometimes")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load invalid SMTP_TLS: %v", err)
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Error("Validate with SMTP_TLS=sometimes should fail")
 	}
 }

@@ -7,6 +7,14 @@ Changelog.
 
 ## [Unreleased]
 
+- Server: new `SMTP_TLS` setting (`auto` default, `starttls`,
+  `implicit`, `none`). `implicit` speaks TLS from the first byte
+  (port-465 style) for mail providers that offer no STARTTLS, which
+  previously made email pairing unusable with them; `starttls`
+  requires the upgrade and fails if it is not advertised; `none` is
+  an explicit plaintext opt-in for trusted local networks (startup
+  warning). Certificates are verified against `SMTP_HOST`, and SMTP
+  conversations now have dial/total timeouts.
 - Fixed Firefox for Android sync staleness (mobile tabs showing 1–2 days
   old on other devices; manual sync failing with `can't access property
   "getAll", e.windows is undefined`): Firefox for Android has no

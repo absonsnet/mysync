@@ -20,14 +20,22 @@ const DefaultTokenTTL = 10 * 365 * 24 * time.Hour
 
 // Config holds all configuration for the server
 type Config struct {
-	ServerAddress  string
-	DatabaseURL    string
-	Domain         string
-	SMTPHost       string
-	SMTPPort       int
-	SMTPUsername   string
-	SMTPPassword   string
-	SMTPFrom       string
+	ServerAddress string
+	DatabaseURL   string
+	Domain        string
+	SMTPHost      string
+	SMTPPort      int
+	SMTPUsername  string
+	SMTPPassword  string
+	SMTPFrom      string
+
+	// SMTPTLS selects how the mailer secures the SMTP connection:
+	// "auto" (default; STARTTLS when the server advertises it, as
+	// smtp.SendMail behaved), "starttls" (require the upgrade, fail
+	// if not advertised), "implicit" (TLS from the first byte, the
+	// port-465 style), or "none" (plaintext, explicit opt-in only —
+	// credentials and links cross the network readable).
+	SMTPTLS        string
 	JWTSecret      string
 	QuotaLimitMB   int64
 	TokenTTL       time.Duration
@@ -79,6 +87,7 @@ func Load() (*Config, error) {
 		SMTPUsername:       getEnv("SMTP_USERNAME", ""),
 		SMTPPassword:       getEnv("SMTP_PASSWORD", ""),
 		SMTPFrom:           getEnv("SMTP_FROM", "noreply@localhost"),
+		SMTPTLS:            strings.ToLower(strings.TrimSpace(getEnv("SMTP_TLS", "auto"))),
 		JWTSecret:          getEnv("JWT_SECRET", ""),
 		QuotaLimitMB:       getEnvInt64("QUOTA_LIMIT_MB", 100),
 		TokenTTL:           getEnvDuration("TOKEN_TTL", DefaultTokenTTL),
@@ -123,6 +132,14 @@ func (c *Config) Validate() error {
 	if c.RegistrationMode != "" && c.RegistrationMode != "open" &&
 		c.RegistrationMode != "invite" {
 		return fmt.Errorf("REGISTRATION_MODE must be 'open' or 'invite'")
+	}
+	switch c.SMTPTLS {
+	case "", "auto", "starttls", "implicit", "none":
+	default:
+		return fmt.Errorf("SMTP_TLS must be 'auto', 'starttls', 'implicit' or 'none'")
+	}
+	if c.SMTPTLS == "none" && c.IsSMTPEnabled() {
+		log.Printf("WARNING: SMTP_TLS=none; SMTP credentials and sign-in links will cross the network in plaintext. Use only on a trusted local network.")
 	}
 	if c.QuotaLimitMB < 0 || c.QuotaLimitMB > 1024*1024 {
 		return fmt.Errorf("QUOTA_LIMIT_MB out of range")

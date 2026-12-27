@@ -35,6 +35,7 @@ services:
       - SMTP_USERNAME=${SMTP_USERNAME:-}
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - SMTP_FROM=${SMTP_FROM:-noreply@localhost}
+      - SMTP_TLS=${SMTP_TLS:-auto}
     volumes:
       - mysync-data:/app/data
     ports:
