@@ -45,6 +45,25 @@ built from it, and without it credential email fails closed (`503`)
 rather than trusting the request `Host` header. Sync, pairing codes
 and invite tokens keep working either way.
 
+## Email (SMTP) TLS modes
+
+`SMTP_TLS` controls how the server secures its connection to your mail
+provider:
+
+- `auto` (default): STARTTLS when the provider advertises it.
+- `starttls`: require STARTTLS; sending fails if it is not advertised.
+- `implicit`: TLS from the first byte (the port-465 style). Use this
+  when your provider offers no STARTTLS — set `SMTP_PORT=465` and
+  `SMTP_TLS=implicit`.
+- `none`: plaintext, explicit opt-in for trusted local networks only.
+  Credentials and sign-in links cross the network readable, and the
+  server warns about it at startup.
+
+Certificates are verified against `SMTP_HOST` in every TLS mode. No
+Google account is needed: any SMTP provider (or your own mail server)
+works, and pairing without email at all — invite tokens and pairing
+codes — always remains available.
+
 The MySync container/binary must listen on `127.0.0.1:8787` only
 (`docker-compose.yml` does this by default), so the plaintext port is
 never reachable from the network.
