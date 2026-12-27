@@ -472,3 +472,114 @@ describe('tombstones', () => {
     expect(bookmarks.nodes.has('100')).toBe(true);
   });
 });
+
+describe('dedupe over-deletion loop guards', () => {
+  test('partial apply does not advance version or mark dirty (no subset push)', async () => {
+    const serverNodes = [
+      ...rootNodes(),
+      { id: 'A', parentId: 'mysync-root-toolbar', title: 'X', url: 'https://x.example/', position: 0 },
+      { id: 'K', parentId: 'mysync-root-toolbar', title: 'Keep', url: 'https://keep.example/', position: 1 }
+    ];
+    const { storage, bookmarks, api, manager } = await setup({
+      server: fakeServer(6, serverNodes, ['B'])
+    });
+    bookmarks.add('100', '1', 'X', 'https://x.example/', 0);
+    bookmarks.add('101', '1', 'Keep', 'https://keep.example/', 1);
+    await storage.setBookmarkIdMaps({
+      nativeToUUID: { 100: 'B', 101: 'K' },
+      uuidToNative: { B: '100', K: '101' },
+      slotOverride: {}
+    });
+    await storage.setBookmarkSyncState({
+      lastServerVersion: 5, lastSyncedAt: Date.now(), localDirty: false,
+      lastServerNodes: [...rootNodes(),
+        { id: 'A', parentId: 'mysync-root-toolbar', title: 'X', url: 'https://x.example/', position: 0 },
+        { id: 'B', parentId: 'mysync-root-toolbar', title: 'X', url: 'https://x.example/', position: 1 },
+        { id: 'K', parentId: 'mysync-root-toolbar', title: 'Keep', url: 'https://keep.example/', position: 2 }]
+    });
+    const origCreate = bookmarks.create.getMockImplementation();
+    bookmarks.create.mockImplementation(async (a) => {
+      if (a.url === 'https://x.example/') throw new Error('Index out of bounds');
+      return origCreate(a);
+    });
+    await manager.pull();
+    manager.stopTimers();
+    const state = await storage.getBookmarkSyncState();
+    expect(state.lastError).toMatch(/^bookmark_apply_partial/);
+    expect(state.localDirty).toBe(false);
+    expect(state.lastServerVersion).toBe(5);
+    // Next sync must pull/retry, never push the subset over the server.
+    bookmarks.create.mockImplementation(origCreate);
+    await manager.runSync();
+    manager.stopTimers();
+    const serverUrls = api.state.nodes.filter((n) => n.url).map((n) => n.url).sort();
+    expect(serverUrls).toEqual(['https://keep.example/', 'https://x.example/']);
+    expect(bookmarks.urls()).toEqual(serverUrls);
+  });
+
+  test('subset push is blocked when most of the base is missing locally', async () => {
+    const base = [...rootNodes(), ...Array.from({ length: 10 }, (_, i) => ({
+      id: 'N' + i, parentId: 'mysync-root-toolbar', title: 'N' + i,
+      url: `https://n${i}.example/`, position: i
+    }))];
+    const { storage, bookmarks, api, manager } = await setup({
+      server: fakeServer(6, base)
+    });
+    bookmarks.add('100', '1', 'N0', 'https://n0.example/', 0);
+    await storage.setBookmarkIdMaps({
+      nativeToUUID: { 100: 'N0' }, uuidToNative: { N0: '100' }, slotOverride: {}
+    });
+    await storage.setBookmarkSyncState({
+      lastServerVersion: 6, lastSyncedAt: Date.now(), localDirty: true,
+      lastServerNodes: base
+    });
+    await expect(manager.push()).rejects.toThrow(/missing most/);
+    manager.stopTimers();
+    expect(api.putBookmarks).not.toHaveBeenCalled();
+    expect(api.state.nodes.filter((n) => n.url)).toHaveLength(10);
+  });
+
+  test('sweep rescues unmapped children of a doomed folder', async () => {
+    const serverNodes = [
+      ...rootNodes(),
+      { id: 'F1', parentId: 'mysync-root-toolbar', title: 'F', url: null, position: 0 },
+      { id: 'A', parentId: 'F1', title: 'X', url: 'https://x.example/', position: 0 }
+    ];
+    const { storage, bookmarks, manager } = await setup({
+      server: fakeServer(6, serverNodes, ['F2', 'B'])
+    });
+    bookmarks.add('100', '1', 'F', undefined, 0);
+    bookmarks.add('101', '100', 'X', 'https://x.example/', 0);
+    bookmarks.add('102', '100', 'Unique', 'https://unique.example/', 1);
+    await storage.setBookmarkIdMaps({
+      nativeToUUID: { 100: 'F2', 101: 'B' },
+      uuidToNative: { F2: '100', B: '101' },
+      slotOverride: {}
+    });
+    await storage.setBookmarkSyncState({
+      lastServerVersion: 5, lastSyncedAt: Date.now(), localDirty: false,
+      lastServerNodes: [...rootNodes(),
+        { id: 'F1', parentId: 'mysync-root-toolbar', title: 'F', url: null, position: 0 },
+        { id: 'A', parentId: 'F1', title: 'X', url: 'https://x.example/', position: 0 },
+        { id: 'F2', parentId: 'mysync-root-toolbar', title: 'F', url: null, position: 1 },
+        { id: 'B', parentId: 'F2', title: 'X', url: 'https://x.example/', position: 0 }]
+    });
+    await manager.pull();
+    manager.stopTimers();
+    expect(bookmarks.urls()).toContain('https://unique.example/');
+    expect(bookmarks.urls()).toContain('https://x.example/');
+  });
+
+  test('create index is clamped to the local child count', async () => {
+    const { bookmarks, manager } = await setup();
+    const uuidToNative = {};
+    const nativeToUUID = {};
+    await manager._create(
+      { id: 'srv-a', title: 'A', url: 'https://a.example/' },
+      '1', 99, uuidToNative, nativeToUUID
+    );
+    expect(bookmarks.create).toHaveBeenCalledWith(
+      expect.objectContaining({ parentId: '1', index: 0 })
+    );
+  });
+});

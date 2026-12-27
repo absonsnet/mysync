@@ -144,6 +144,23 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 	}
 	keptNodes, tombstonedNodes := stripTombstoned(body.Nodes, tombstoneSet)
 
+	// Reintroduction guard: exact duplicates arriving under new ids
+	// while an identical copy already exists server-side are stripped
+	// (and tombstoned below), so a fresh profile cannot resurrect
+	// deduped bookmarks under fresh UUIDs after every cleanup.
+	existingNodes, err := r.loadBookmarkNodes(tx, userID)
+	if err != nil {
+		log.Printf("putBookmarks: existing nodes: %v", err)
+		writeError(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+	existingIDs := make(map[string]bool, len(existingNodes))
+	for _, n := range existingNodes {
+		existingIDs[n.ID] = true
+	}
+	var strippedDuplicates []string
+	keptNodes, strippedDuplicates = stripReintroducedExactDuplicates(keptNodes, existingIDs)
+
 	clean, skippedNodes, verr := validateBookmarkNodes(keptNodes)
 	if verr != "" {
 		writeError(w, verr, http.StatusBadRequest)
@@ -189,6 +206,17 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
+	for _, id := range strippedDuplicates {
+		if _, err := tx.Exec(
+			`INSERT OR IGNORE INTO bookmark_tombstones (user_id, node_id, tree_version, created_at)
+			 VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
+			userID, id, newVer,
+		); err != nil {
+			log.Printf("putBookmarks: tombstone duplicate: %v", err)
+			writeError(w, "Database error", http.StatusInternalServerError)
+			return
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, "Database error", http.StatusInternalServerError)
 		return
@@ -206,6 +234,7 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 		"changed":          boolToInt(changed),
 		"skipped_nodes":    int64(skippedNodes),
 		"tombstoned_nodes": int64(tombstonedNodes),
+		"duplicate_nodes_stripped": int64(len(strippedDuplicates)),
 	})
 }
 

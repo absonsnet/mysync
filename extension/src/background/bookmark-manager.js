@@ -1009,6 +1009,34 @@
           'Local bookmark tree looks empty while the server has bookmarks; upload blocked to protect the account tree'
         );
       }
+      // Subset-push guard: a full-tree PUT missing most of the merge
+      // base deletes those bookmarks server-side. That is the signature
+      // of a partial apply / broken local tree, not a user deleting
+      // half their bookmarks at once. Block and let the next pull heal
+      // instead of uploading the subset. Tombstoned base nodes are
+      // expected to be missing and do not count.
+      {
+        const baseContent = (st.lastServerNodes || []).filter(
+          (n) => n && !isRootUUID(n.id)
+        );
+        if (baseContent.length >= 10) {
+          const tomb = tombstoneSetOf(st.bookmarkTombstones);
+          const present = new Set((body.nodes || []).map((n) => String(n.id)));
+          const missing = baseContent.filter(
+            (n) => !present.has(String(n.id)) && !tomb.has(String(n.id))
+          );
+          const judged = baseContent.filter((n) => !tomb.has(String(n.id)));
+          if (judged.length >= 10 && missing.length > judged.length / 2) {
+            await this.storage.setBookmarkSyncState({
+              lastError: 'subset_push_blocked',
+              localDirty: false
+            });
+            throw new Error(
+              'Local bookmark tree is missing most synced bookmarks; upload blocked to protect the account tree'
+            );
+          }
+        }
+      }
       let res;
       let stored = body.nodes;
       try {
@@ -1320,6 +1348,13 @@
       }
       this._editDuringApply = false;
       const st = await this.storage.getBookmarkSyncState();
+      if (typeof st.lastError === 'string' &&
+          st.lastError.startsWith('bookmark_apply_partial')) {
+        // Divergence here is our own incomplete apply, not a user edit.
+        // Marking dirty would push the subset and delete survivors
+        // server-side; the next pull retries the apply instead.
+        return;
+      }
       const base = Array.isArray(st.lastServerNodes) ? st.lastServerNodes : null;
       if (!base) {
         await this.markDirtyAndSync();
@@ -1882,8 +1917,15 @@
                 try {
                   await this.ext.bookmarks.move(local, { parentId: parentIdForCreate, index: n.position || 0 });
                 } catch (e) {
-                  applyFailures++;
-                  logger.warn('Bookmark move', e);
+                  // Sparse server positions can exceed the local child
+                  // count; retry appending rather than failing the apply
+                  // (a failed move out of a doomed folder is fatal below).
+                  try {
+                    await this.ext.bookmarks.move(local, { parentId: parentIdForCreate });
+                  } catch (e2) {
+                    applyFailures++;
+                    logger.warn('Bookmark move', e2);
+                  }
                 }
               } else if (!collapsedRootItem &&
                          typeof cur.index === 'number' &&
@@ -2011,20 +2053,29 @@
       }
 
       await this.storage.setBookmarkIdMaps({ nativeToUUID, uuidToNative, slotOverride });
+      if (applyFailures > 0) {
+        // Partial apply must never advance the version/base or mark the
+        // profile dirty: dirty makes the next runSync push first, and
+        // pushing this incomplete local tree would delete the very
+        // survivors that failed to apply from the server. Keep the old
+        // version so the next pull retries the same server tree.
+        await this.storage.setBookmarkSyncState({
+          lastError: sweepError || `bookmark_apply_partial:${applyFailures}`,
+          localDirty: false
+        });
+        return;
+      }
       await this.storage.setBookmarkSyncState({
         lastServerVersion: version,
         // The merge base for the next conflict: what the server held at this
         // version. Without it a merge cannot tell a deletion from an addition.
         lastServerNodes: snapshotNodes(nodes),
         lastSyncedAt: Date.now(),
-        lastError: sweepError ||
-          (applyFailures > 0 ? `bookmark_apply_partial:${applyFailures}` : null),
+        lastError: sweepError || null,
         // A completed sweep resolves any conflict an earlier blocked
         // sweep parked; a still-blocked sweep keeps its parked conflict.
         ...(sweepError ? {} : { pendingConflict: null }),
-        // Partial apply: keep dirty so a later sync retries instead of
-        // treating divergence as the new clean base.
-        localDirty: legacy.changed || applyFailures > 0
+        localDirty: legacy.changed
       });
       if (legacy.changed) {
         // The server still holds the placeholder roots; upload the corrected
@@ -2069,6 +2120,46 @@
         });
       } catch (e) {
         logger.warn('Bookmark sweep tree walk failed; removing individually', e);
+      }
+      // Rescue collateral: removeTree on a doomed folder would also delete
+      // children that are not doomed — live mapped survivors physically
+      // inside it, and unmapped local bookmarks never synced. Move every
+      // non-doomed node whose parent is doomed to its nearest non-doomed
+      // ancestor before removing anything.
+      try {
+        const tree = await this.ext.bookmarks.getTree();
+        const parentOf = new Map();
+        const all = [];
+        const walk = (node) => {
+          for (const c of (node && node.children) || []) {
+            parentOf.set(String(c.id), String(node.id));
+            all.push(c);
+            walk(c);
+          }
+        };
+        walk(tree && tree[0]);
+        for (const c of all) {
+          const nid = String(c.id);
+          if (doomedNatives.has(nid) || protectedIds.has(nid)) {
+            continue;
+          }
+          let cur = parentOf.get(nid);
+          if (!cur || !doomedNatives.has(cur)) {
+            continue;
+          }
+          while (cur != null && doomedNatives.has(cur)) {
+            cur = parentOf.get(cur);
+          }
+          if (cur != null) {
+            try {
+              await this.ext.bookmarks.move(nid, { parentId: cur });
+            } catch (e) {
+              logger.warn('Bookmark sweep rescue move', e);
+            }
+          }
+        }
+      } catch (e) {
+        logger.warn('Bookmark sweep rescue failed', e);
       }
       await this._trashSubtrees(topmost);
       for (const nid of topmost) {
@@ -2262,9 +2353,19 @@
         // getChildren can fail on invalid parentId; fall through to create.
       }
 
+      // Server positions can be sparse (dedupe removed siblings), so the
+      // requested index may exceed the local child count; Firefox throws
+      // "Index out of bounds" instead of appending. Clamp to append.
+      let safeIndex = index;
+      try {
+        const siblings = await this.ext.bookmarks.getChildren(parentId);
+        if (Array.isArray(siblings)) {
+          safeIndex = Math.min(Math.max(0, index || 0), siblings.length);
+        }
+      } catch (e) { /* fall through with requested index */ }
       const created = await this.ext.bookmarks.create({
         parentId,
-        index,
+        index: safeIndex,
         title: n.title || '',
         url: isFolder ? undefined : n.url
       });

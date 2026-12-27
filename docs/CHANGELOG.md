@@ -7,6 +7,22 @@ Changelog.
 
 ## [Unreleased]
 
+- Fixed a dedupe over-deletion loop: a partially-applied bookmark pull
+  (e.g. a create failing on a sparse server position) marked the
+  profile dirty, so the next sync pushed the incomplete local tree
+  first and deleted the survivors server-side; repeated dedupe runs
+  then kept finding "more duplicates" as devices reintroduced copies
+  under new ids. Partial applies no longer advance the version or
+  mark dirty (the next pull retries), a push missing most of the
+  merge base is blocked, sweep removal rescues live/unmapped children
+  of doomed folders, create/move indexes are clamped, and the server
+  strips exact duplicates reintroduced under new ids while an
+  identical copy already exists. Cross-folder dedupe now defaults to
+  "keep all copies" (applying without choosing removes nothing) and
+  gains a keep-first-for-ALL-groups action so the 100-group preview
+  cap never forces repeated runs. Dedupe backups are restorable from
+  the account page: per-run Restore, Restore ALL backups, or upload a
+  downloaded backup JSON.
 - Server: new `SMTP_TLS` setting (`auto` default, `starttls`,
   `implicit`, `none`). `implicit` speaks TLS from the first byte
   (port-465 style) for mail providers that offer no STARTTLS, which
