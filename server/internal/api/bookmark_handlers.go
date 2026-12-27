@@ -230,10 +230,10 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 	// (bookmarklets, place: queries) so the client can surface the count
 	// instead of the nodes silently vanishing from the synced tree.
 	writeJSON(w, map[string]int64{
-		"version":          newVer,
-		"changed":          boolToInt(changed),
-		"skipped_nodes":    int64(skippedNodes),
-		"tombstoned_nodes": int64(tombstonedNodes),
+		"version":                  newVer,
+		"changed":                  boolToInt(changed),
+		"skipped_nodes":            int64(skippedNodes),
+		"tombstoned_nodes":         int64(tombstonedNodes),
 		"duplicate_nodes_stripped": int64(len(strippedDuplicates)),
 	})
 }
