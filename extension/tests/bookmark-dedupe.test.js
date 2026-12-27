@@ -483,7 +483,7 @@ describe('dedupe over-deletion loop guards', () => {
     const { storage, bookmarks, api, manager } = await setup({
       server: fakeServer(6, serverNodes, ['B'])
     });
-    bookmarks.add('100', '1', 'X', 'https://x.example/', 0);
+    bookmarks.add('100', '2', 'X', 'https://x.example/', 0);
     bookmarks.add('101', '1', 'Keep', 'https://keep.example/', 1);
     await storage.setBookmarkIdMaps({
       nativeToUUID: { 100: 'B', 101: 'K' },

@@ -535,13 +535,14 @@
     }
 
     /** UUIDs that must not be re-linked away: the server tree plus the base. */
-    _protectedUUIDs(serverNodes, st) {
+    _protectedUUIDs(serverNodes, st, tombstones) {
+      const dead = tombstoneSetOf(tombstones);
       const out = new Set();
       for (const n of serverNodes || []) {
-        if (n && n.id) out.add(String(n.id));
+        if (n && n.id && !dead.has(String(n.id))) out.add(String(n.id));
       }
       for (const n of (st && st.lastServerNodes) || []) {
-        if (n && n.id) out.add(String(n.id));
+        if (n && n.id && !dead.has(String(n.id))) out.add(String(n.id));
       }
       return out;
     }
@@ -955,7 +956,7 @@
           const legacy = this._normalizeLegacyRoots(split.live);
           const serverNodes = legacy.nodes;
           const protectedUUIDs = this._protectedUUIDs(
-            [...serverNodes, ...split.dead], st
+            [...serverNodes, ...split.dead], st, tombstones
           );
           await this._adoptServerNodes(serverNodes, protectedUUIDs);
           if (split.dead.length > 0) {
@@ -1153,7 +1154,7 @@
       // Tombstoned nodes are adopted second (live copies win a shared
       // local match) so a local copy of a deleted bookmark carries the
       // tombstoned UUID and is filtered out of the merge.
-      const protectedUUIDs = this._protectedUUIDs([...serverNodes, ...split.dead], st);
+      const protectedUUIDs = this._protectedUUIDs([...serverNodes, ...split.dead], st, tombstones);
       let adopted = await this._adoptServerNodes(serverNodes, protectedUUIDs);
       if (split.dead.length > 0) {
         adopted += await this._adoptServerNodes(split.dead, protectedUUIDs);
@@ -1192,7 +1193,7 @@
       // Same adopt-before-merge as the 409 path: shared content under two
       // UUIDs must collapse to the server UUID, not union into duplicates.
       const protectedUUIDs = this._protectedUUIDs(
-        [...liveServerNodes, ...(deadNodes || [])], st
+        [...liveServerNodes, ...(deadNodes || [])], st, dead
       );
       await this._adoptServerNodes(liveServerNodes, protectedUUIDs);
       if (deadNodes && deadNodes.length > 0) {
@@ -1809,7 +1810,7 @@
       // Claim nodes we already hold under different ids *before* anything is
       // created or swept, so a reinstall re-links instead of duplicating.
       const applyState = await this.storage.getBookmarkSyncState();
-      const protectedUUIDs = this._protectedUUIDs([...nodes, ...split.dead], applyState);
+      const protectedUUIDs = this._protectedUUIDs([...nodes, ...split.dead], applyState, tombstones);
       await this._adoptByContent(nodes, nativeToUUID, uuidToNative, {
         slotOverride,
         protectedUUIDs
@@ -1983,7 +1984,7 @@
       // below must carry it through instead of clearing lastError, or the
       // options UI cannot tell a diverged id space from a plain conflict.
       let sweepError = null;
-      if (deleteOrphans) {
+      if (deleteOrphans && applyFailures === 0) {
         const serverSet = new Set(nodes.map((x) => x && x.id).filter(Boolean));
         // Roots are always mapped and always present; they'd mask a genuine
         // divergence, so judge overlap on real content only — and on the
@@ -2244,6 +2245,8 @@
       );
 
       let restored = 0;
+      let restoreFailed = 0;
+      const totalItems = batches.reduce((n, b) => n + ((b.items && b.items.length) || 0), 0);
       this._applying = true;
       this._editDuringApply = false;
       try {
@@ -2256,11 +2259,12 @@
             try {
               await this.ext.bookmarks.create({
                 parentId: String(folder.id),
-                title: it.path ? `${it.path} — ${it.title}` : it.title,
+                title: it.title,
                 url: it.url
               });
               restored++;
             } catch (e) {
+              restoreFailed++;
               logger.warn('Bookmark restore item failed', e);
             }
           }
@@ -2277,7 +2281,11 @@
           );
         }, 3000);
       }
-      await this.storage.set('bookmarkTrash', []);
+      // Keep the trash unless every item restored: clearing it after a
+      // partial restore permanently loses the remainder.
+      if (restoreFailed === 0 && restored >= totalItems) {
+        await this.storage.set('bookmarkTrash', []);
+      }
       if (restored > 0) {
         // Restored bookmarks are a local change like any other: mark dirty
         // immediately (the _applying guard suppresses the listener path) and
@@ -2291,7 +2299,7 @@
           void this.push().catch((e) => logger.warn('Bookmark push after trash restore', e));
         }
       }
-      return { ok: true, restored };
+      return { ok: restoreFailed === 0, restored, failed: restoreFailed };
     }
 
     async trashSummary() {
