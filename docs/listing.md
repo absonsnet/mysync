@@ -12,7 +12,7 @@ MySync
 
 ## Short description (≤132 chars for Chrome Web Store)
 
-Sync tabs, bookmarks and history across Chrome and Firefox through a server you control. No cloud account, no trackers.
+Chrome Sync, but cross-browser: tabs, bookmarks, history and send-to-device between Chrome and Firefox. No cloud account.
 
 (121 characters.)
 

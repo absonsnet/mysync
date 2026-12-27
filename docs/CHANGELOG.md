@@ -5,7 +5,7 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
-## [Unreleased]
+## [Extension 1.5.3] — 2026-12-27
 
 - Fixed the stale red toolbar badge / "Server unreachable" with an
   empty device list while the server was fine: a single transient
