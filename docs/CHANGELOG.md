@@ -5,7 +5,7 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
-## [Unreleased]
+## [Extension 1.5.5] — 2026-12-27
 
 - Fixed a dedupe over-deletion loop: a partially-applied bookmark pull
   (e.g. a create failing on a sparse server position) marked the
@@ -23,14 +23,7 @@ Changelog.
   cap never forces repeated runs. Dedupe backups are restorable from
   the account page: per-run Restore, Restore ALL backups, or upload a
   downloaded backup JSON.
-- Server: new `SMTP_TLS` setting (`auto` default, `starttls`,
-  `implicit`, `none`). `implicit` speaks TLS from the first byte
-  (port-465 style) for mail providers that offer no STARTTLS, which
-  previously made email pairing unusable with them; `starttls`
-  requires the upgrade and fails if it is not advertised; `none` is
-  an explicit plaintext opt-in for trusted local networks (startup
-  warning). Certificates are verified against `SMTP_HOST`, and SMTP
-  conversations now have dial/total timeouts.
+
 - Fixed Firefox for Android sync staleness (mobile tabs showing 1–2 days
   old on other devices; manual sync failing with `can't access property
   "getAll", e.windows is undefined`): Firefox for Android has no
@@ -43,6 +36,22 @@ Changelog.
   alarms are kept across background restarts instead of being postponed
   by clear+recreate on every cold start, and a waking background syncs
   immediately when tab events are queued or the interval has elapsed.
+
+## [Server 1.5.5] — 2026-12-27
+
+- Server: new `SMTP_TLS` setting (`auto` default, `starttls`,
+  `implicit`, `none`). `implicit` speaks TLS from the first byte
+  (port-465 style) for mail providers that offer no STARTTLS, which
+  previously made email pairing unusable with them; `starttls`
+  requires the upgrade and fails if it is not advertised; `none` is
+  an explicit plaintext opt-in for trusted local networks (startup
+  warning). Certificates are verified against `SMTP_HOST`, and SMTP
+  conversations now have dial/total timeouts.
+- Dedupe backups are restorable from the account page (per-run
+  Restore, Restore ALL backups, upload a downloaded backup JSON),
+  cross-folder dedupe defaults to keep-all with a keep-first-for-ALL
+  action, and exact duplicates reintroduced under new ids are
+  stripped on upload while an identical copy already exists.
 
 ## [Extension 1.5.4] — 2026-12-27
 
