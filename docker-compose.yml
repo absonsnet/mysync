@@ -21,6 +21,8 @@ services:
       - TOKEN_TTL=${TOKEN_TTL:-87600h}
       - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-120}
       - MAX_BODY_BYTES=${MAX_BODY_BYTES:-2097152}
+      - REGISTRATION_MODE=${REGISTRATION_MODE:-open}
+      - MAX_DEVICES_PER_USER=${MAX_DEVICES_PER_USER:-50}
       # Extension origins are always allowed; list exact extra origins only.
       # A literal * is ignored outside dev mode (startup warning).
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}

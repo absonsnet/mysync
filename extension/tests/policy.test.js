@@ -209,15 +209,21 @@ describe('normalizeServerUrl / serverOriginPattern', () => {
     expect(policy.normalizeServerUrl(42)).toBe('');
   });
 
-  test('origin pattern is the exact origin, port included, never a wildcard host', () => {
+  test('origin pattern is scheme+host, port omitted, never a wildcard host', () => {
+    // Port omitted on purpose: Firefox match patterns do not support
+    // ports, so naming one made the permission ungrantable there for
+    // any server on a custom port (the default :8787 included). A
+    // portless pattern matches any port in Chrome and Firefox alike.
     expect(policy.serverOriginPattern('https://sync.example.com'))
       .toBe('https://sync.example.com/*');
     expect(policy.serverOriginPattern('https://sync.example.com:8443/some/path?x=1'))
-      .toBe('https://sync.example.com:8443/*');
-    expect(policy.serverOriginPattern('http://localhost:8080'))
-      .toBe('http://localhost:8080/*');
-    expect(policy.serverOriginPattern('http://192.168.1.10:17410/'))
-      .toBe('http://192.168.1.10:17410/*');
+      .toBe('https://sync.example.com/*');
+    expect(policy.serverOriginPattern('http://localhost:8787'))
+      .toBe('http://localhost/*');
+    expect(policy.serverOriginPattern('http://192.168.1.10:8787/'))
+      .toBe('http://192.168.1.10/*');
+    expect(policy.serverOriginPattern('https://sync.example.com/'))
+      .toBe('https://sync.example.com/*');
   });
 
   test.each(['', 'not a url', 'ftp://example.com/', 'javascript:alert(1)', null, undefined])(
@@ -226,6 +232,43 @@ describe('normalizeServerUrl / serverOriginPattern', () => {
       expect(policy.serverOriginPattern(url)).toBeNull();
     }
   );
+});
+
+describe('host permission request', () => {
+  const origBrowser = global.browser;
+  const origChrome = global.chrome;
+  const setPerms = (permissions) => {
+    global.browser = { permissions };
+    global.chrome = global.browser;
+  };
+  afterEach(() => { global.browser = origBrowser; global.chrome = origChrome; });
+
+  test('request is called directly (no awaited contains spending the gesture) with the portless pattern', async () => {
+    const calls = [];
+    setPerms({
+      contains: jest.fn(async () => { calls.push('contains'); return false; }),
+      request: jest.fn(async (arg) => { calls.push(['request', arg]); return true; })
+    });
+    await expect(policy.requestServerHostPermission('http://192.168.1.10:8787'))
+      .resolves.toBe(true);
+    expect(calls).toEqual([['request', { origins: ['http://192.168.1.10/*'] }]]);
+  });
+
+  test('declined request resolves false, never throws', async () => {
+    setPerms({ request: jest.fn(async () => false) });
+    await expect(policy.requestServerHostPermission('https://sync.example.com'))
+      .resolves.toBe(false);
+    setPerms({ request: jest.fn(async () => { throw new Error('gesture'); }) });
+    await expect(policy.requestServerHostPermission('https://sync.example.com'))
+      .resolves.toBe(false);
+  });
+
+  test('hasServerHostPermission checks the portless pattern', async () => {
+    const contains = jest.fn(async () => true);
+    setPerms({ contains });
+    await expect(policy.hasServerHostPermission('http://localhost:8787')).resolves.toBe(true);
+    expect(contains).toHaveBeenCalledWith({ origins: ['http://localhost/*'] });
+  });
 });
 
 describe('token expiry decoding', () => {

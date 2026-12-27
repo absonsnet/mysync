@@ -57,6 +57,7 @@ class OptionsController {
       deviceName: document.getElementById('deviceName'),
 
       testConnectionBtn: document.getElementById('testConnectionBtn'),
+      grantHostPermissionBtn: document.getElementById('grantHostPermissionBtn'),
       requestMagicLinkBtn: document.getElementById('requestMagicLinkBtn'),
       activateDeviceBtn: document.getElementById('activateDeviceBtn'),
       resendMagicLinkBtn: document.getElementById('resendMagicLinkBtn'),
@@ -538,6 +539,7 @@ class OptionsController {
 
   setupEventListeners() {
     this.elements.testConnectionBtn?.addEventListener('click', () => this.testConnection());
+    this.elements.grantHostPermissionBtn?.addEventListener('click', () => this.grantServerAccess());
     this.elements.authBannerBtn?.addEventListener('click', () => this.switchTab('setup'));
     this.elements.requestMagicLinkBtn?.addEventListener('click', () => this.requestMagicLink());
     this.elements.activateDeviceBtn?.addEventListener('click', () => this.activateDevice());
@@ -818,14 +820,51 @@ class OptionsController {
    */
   async ensureServerHostPermission(serverUrl) {
     const granted = await MySyncPolicy.requestServerHostPermission(serverUrl);
+    this.updateGrantButton(granted);
     if (!granted) {
       const pattern = MySyncPolicy.serverOriginPattern(serverUrl);
       this.showNotification(
-        `Host permission for ${pattern || serverUrl} was not granted. ` +
-        'Continuing anyway; if sync fails, use Test connection and allow access to this server.'
+        `Browser access to ${pattern || serverUrl} was not granted. ` +
+        'The server may still answer (its CORS policy allows extension ' +
+        'origins), but sync and realtime are not reliable until you ' +
+        'click "Grant server access" and allow it.'
       );
     }
     return granted;
+  }
+
+  /** Show the recovery button only while access is missing. */
+  updateGrantButton(granted) {
+    if (this.elements.grantHostPermissionBtn) {
+      this.elements.grantHostPermissionBtn.style.display = granted ? 'none' : '';
+    }
+  }
+
+  /**
+   * Recovery path when the pairing/test prompt was declined (or never
+   * appeared): a dedicated click whose only job is the permission
+   * request, so the browser prompt reliably gets its user gesture.
+   */
+  async grantServerAccess() {
+    const typed = this.elements.serverUrl.value.trim();
+    const config = await this.storage.getConfig();
+    const serverUrl = typed || config.serverUrl || '';
+    if (!this.validateServerUrl(serverUrl)) {
+      return;
+    }
+    const granted = await this.ensureServerHostPermission(serverUrl);
+    if (granted) {
+      this.showStatus('ok', 'Server access granted — sync can reach this server.');
+      await this.refreshPairedStatusFromStorage();
+    } else {
+      this.showStatus(
+        'warning',
+        'Browser access to this server is still not granted. ' +
+        'Click "Grant server access" and choose Allow in the browser prompt; ' +
+        'if no prompt appears, check the extension site-access ' +
+        'settings in your browser (chrome://extensions or about:addons).'
+      );
+    }
   }
 
   /** Persist a successful pairing atomically (server + fresh token together). */
@@ -864,7 +903,7 @@ class OptionsController {
       return;
     }
 
-    await this.ensureServerHostPermission(serverUrl);
+    const hostGranted = await this.ensureServerHostPermission(serverUrl);
     this.showLoading('Testing connection...');
     const config = await this.storage.getConfig();
     const pairedHere = !!config.deviceToken &&
@@ -878,7 +917,14 @@ class OptionsController {
         const result = await MySyncPolicy.verifyServerAndAuth(this.storage, this.apiClient);
         this.hideLoading();
         await this.refreshAuthBanner();
-        if (result.ok && result.authenticated) {
+        if (result.ok && result.authenticated && !hostGranted) {
+          // Reachable via the server's CORS policy is not the same as
+          // granted: never report plain success while access is missing.
+          this.showStatus('warning',
+            'Server reachable and this device is paired, but browser ' +
+            'access to this server is not granted. Click "Grant server ' +
+            'access" and allow it — sync and realtime may fail until then.');
+        } else if (result.ok && result.authenticated) {
           this.showStatus('ok', result.healed
             ? 'Server reachable · session renewed'
             : 'Server reachable · this device is paired');
@@ -894,9 +940,16 @@ class OptionsController {
       const client = APIClient.tokenless(serverUrl);
       const response = await client.healthCheck();
       this.hideLoading();
-      this.showStatus('connected', response?.status
-        ? `Server: ${response.status} (not paired to this server)`
-        : 'Server reachable (not paired to this server)');
+      if (!hostGranted) {
+        this.showStatus('warning',
+          'Server reachable (not paired to this server), but browser ' +
+          'access to it is not granted. Click "Grant server access" ' +
+          'and allow it before pairing.');
+      } else {
+        this.showStatus('connected', response?.status
+          ? `Server: ${response.status} (not paired to this server)`
+          : 'Server reachable (not paired to this server)');
+      }
     } catch (error) {
       this.hideLoading();
       this.showStatus('error', `Connection failed: ${error.message}`);
@@ -3389,13 +3442,15 @@ class OptionsController {
     const config = await this.storage.getConfig();
     if (config.serverUrl && config.deviceToken &&
         !(await MySyncPolicy.hasServerHostPermission(config.serverUrl))) {
+      this.updateGrantButton(false);
       this.showStatus(
         'warning',
-        'Paired, but host permission for this server is not granted. ' +
-        'Click Test connection and allow access, or sync may fail.'
+        'Paired, but browser access to this server is not granted. ' +
+        'Click "Grant server access" and allow it, or sync may fail.'
       );
       return;
     }
+    this.updateGrantButton(true);
     const st = await this.storage.getSyncState();
     await this.refreshAuthBanner();
     if (st?.authState) {
