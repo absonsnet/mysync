@@ -5,6 +5,22 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
+## Unreleased
+
+- Fixed "server reachable but host permission not granted" for
+  self-hosted servers on a custom port (default `:8787` included),
+  worst on Firefox: the requested host-permission pattern named the
+  port, which Firefox match patterns do not support, so the grant
+  could never match — while the server's CORS policy let Test
+  connection succeed anyway, masking it. The pattern is now
+  scheme+host (any port), the request is made directly in the click
+  handler with no awaited pre-check spending the user gesture, Test
+  connection no longer reports plain success while access is missing,
+  and the Connection tab gains a **Grant server access** recovery
+  button. README/self-hosting docs now cover every install method
+  (public server, Docker, release binary, from source) and a
+  troubleshooting entry for this exact message.
+
 ## [Extension 1.5.3] — 2026-12-27
 
 - Fixed the stale red toolbar badge / "Server unreachable" with an

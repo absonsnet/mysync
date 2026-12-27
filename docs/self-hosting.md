@@ -7,6 +7,30 @@ of the [README](../README.md) for environment variables, Docker Compose,
 backup/restore, and the security model — read that before trusting an
 instance with your browsing data.
 
+## Ways to run it
+
+- **Docker Compose** (repo root): `cp .env.example .env`, set a real
+  `JWT_SECRET` (and `DOMAIN` if SMTP is on), `docker compose up -d
+  --build`. Binds `127.0.0.1:8787`; data in the `mysync-data` volume.
+  First-boot invite token: `docker compose logs mysync-server`.
+- **Release binary**: download `mysync-server-vX.Y.Z-<os>-<arch>` from
+  GitHub Releases, verify against `SHA256SUMS`, put a `.env` beside it
+  (or export the variables), run `./mysync-server serve` under your
+  process manager with `SERVER_ADDRESS=127.0.0.1:8787`.
+- **From source**: `git clone`, `cp .env.example .env`, then in
+  `server/`: `go mod download && CGO_ENABLED=0 go build -o
+  mysync-server ./cmd && ./mysync-server serve` (Go 1.25+; `go run
+  ./cmd serve` also works; Windows: `run-server.ps1` in the repo root).
+
+Whichever method: on first boot with an empty database the log banner
+prints a one-time invite token (24 h) — paste it into the extension's
+Connection tab to pair the first browser, and **Allow** the browser's
+site-access prompt for your server when it appears. If the extension
+says the server is reachable but access is not granted, use the
+**Grant server access** button on that tab (see README
+Troubleshooting). Later browsers pair with a code from an
+already-paired device, or by email if SMTP + `DOMAIN` are configured.
+
 ## nginx reverse proxy example
 
 Adjust `server_name` and certificate paths, then set in the server env:

@@ -29,7 +29,7 @@ talks to the server URL you configure: your own machine/VPS, or an
 instance someone you trust operates.
 
 **Status:** in daily use and published in both stores. Current versions:
-extension **1.5.2**, server **1.5.0** (see
+extension **1.5.3**, server **1.5.0** (see
 [docs/CHANGELOG.md](docs/CHANGELOG.md)); the two sides release independently
 (`ext-vX.Y.Z` / `server-vX.Y.Z` tags) and each keeps working with the
 previous version of the other. Data formats are stable within a major
@@ -131,9 +131,16 @@ browsers with a pairing code (below). Note the
 [security model](#security-model): the instance operator can read synced
 data, so self-host if that matters to you.
 
-**Self-hosted / local testing** in a few minutes. You need Go 1.25+
-(server) and Chrome 116+ or Firefox 140+ (extension). Node is not required
-for this path.
+**Self-hosted / local testing** in a few minutes. Ways to run the server:
+
+| Method | Needs | Notes |
+|---|---|---|
+| Public server | nothing | `https://mysync.absons.net`, pair by email (above) |
+| Docker Compose | Docker | [Production Deployment](#production-deployment); binds `127.0.0.1:8787` |
+| Release binary | nothing | Download `mysync-server-vX.Y.Z-<os>-<arch>` from [GitHub Releases](https://github.com/absonsnet/mysync/releases), verify `SHA256SUMS`, run it beside a `.env` |
+| From source (this section) | Go 1.25+ | Clone, build, run — no Node needed for the server |
+
+Chrome 116+ or Firefox 140+ for the extension either way.
 
 ### 1. Configure and run the server
 
@@ -155,13 +162,20 @@ DEV_MODE=true
 `/auth/magic-link` pair a device for any email with no verification. Never
 enable it on a server other people can reach.
 
-Build and run:
+Install dependencies and build (first build downloads the Go modules;
+after that it is fully offline), then run:
 
 ```bash
 cd server
+go mod download
 CGO_ENABLED=0 go build -o mysync-server ./cmd
 ./mysync-server serve
 ```
+
+No build step is strictly required either: `go run ./cmd serve` from
+`server/` does the same for a quick try. On Windows, `run-server.ps1`
+in the repo root creates `.env` with a generated secret if missing and
+starts the server via `go run`.
 
 On first boot (empty database) the server prints a one-time **bootstrap
 invite token** in its startup banner. Copy it — it pairs your first browser
@@ -175,7 +189,6 @@ curl http://localhost:8787/healthz
 # {"server_epoch":"...","status":"ok","version":"..."}
 ```
 
-On Windows, `.\run-server.ps1` from the repo root is an alternative launcher.
 
 ### 2. Load the extension
 
@@ -201,10 +214,17 @@ Extension icon → **Open Settings** → **Connection** tab. Enter your server U
   (local testing only).
 - **Pairing code** — for additional browsers once one is paired (below).
 
-When you pair, the browser asks for permission to access exactly that
-server's origin. Grant it; without it the extension may still work if the
-server's CORS policy allows the extension origin, but the grant is the
-reliable path.
+When you click Test connection or a pairing button, the browser asks
+for permission to access that server's site (scheme + host, e.g.
+`https://sync.example.com/*` or `http://192.168.1.10/*`). **Choose
+Allow.** This is a separate step from the server being reachable: the
+server's CORS policy lets the test/pairing request succeed even without
+the grant, so "server reachable" alone does not mean sync will work —
+realtime and background sync need the grant. If you declined it (or no
+prompt appeared), the Connection tab shows a **Grant server access**
+button; click it and allow. You can also check/change it later in
+`chrome://extensions` → MySync → Site access, or `about:addons` →
+MySync → Permissions.
 
 ## Pairing Methods
 
@@ -361,6 +381,20 @@ the right version. See [docs/BUILDING.md](docs/BUILDING.md), [docs/RELEASING.md]
 and the store checklists in [docs/](docs/).
 
 ## Troubleshooting
+
+- **"Test shows server reachable but permission for host not granted."**
+  The server is fine — the browser has not granted the extension access
+  to that site. Reachability works without the grant because the
+  server's CORS policy always allows extension origins; background sync
+  and realtime still need the grant. Fix: Settings → **Connection** →
+  **Grant server access** (appears next to Test connection when access
+  is missing) and choose **Allow** in the browser prompt. If no prompt
+  appears, grant it manually: `chrome://extensions` → MySync → Site
+  access, or `about:addons` → MySync → Permissions. Note the server URL
+  must include the scheme (`https://…` or `http://…:8787`); a bare
+  hostname is not a valid server URL. On Firefox, servers on a custom
+  port (the default `:8787` included) are covered by the same grant —
+  the permission is per scheme+host, any port.
 
 - **Pairing code generation returns 401.** Generating a code requires an
   already-paired device. Extension 1.2.0 did not send its device token for

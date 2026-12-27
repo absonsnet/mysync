@@ -106,7 +106,7 @@ periodic polling.
 | `notifications` | "Link from <device>" notification when another paired device sends you a link and auto-open is off (click opens it; received links also wait in the popup inbox), plus send success/failure notices. By default received links open in a new tab automatically. |
 | `offscreen` (Chrome only) | Hold the realtime WebSocket in an offscreen document. No page content is read. |
 | Host: `http://localhost/*` | Talk to a locally running MySync server during setup/testing. |
-| Optional host: `https://*/*`, `http://*/*` | **Not granted at install.** At pairing, the extension requests permission for exactly your server's origin (e.g. `https://sync.example.com/*`) — never a wildcard in practice. Declining still lets it try via the server's CORS policy. |
+| Optional host: `https://*/*`, `http://*/*` | **Not granted at install.** At pairing/test, the extension requests permission for your server's scheme+host (e.g. `https://sync.example.com/*`; port omitted because Firefox match patterns do not support ports, so the grant covers any port on that host) — never a wildcard host in practice. Declining still lets requests try via the server's CORS policy, which is why Test can say "reachable" while access is not granted; the Connection tab then offers a **Grant server access** recovery button. |
 
 The extension contacts only the server URL you configure (plus opening the
 project GitHub page if you click Help). No analytics, ads, trackers, or

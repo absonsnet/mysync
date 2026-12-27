@@ -383,16 +383,22 @@
   }
 
   /**
-   * Exact-origin match pattern for an optional host-permission request,
-   * e.g. https://sync.example.com:8443/* — never a wildcard host.
+   * Host match pattern for an optional host-permission request, e.g.
+   * https://sync.example.com/* — never a wildcard host. The port is
+   * deliberately omitted: Firefox match patterns do not support ports,
+   * so a pattern naming one (https://host:8787/*) never matches there
+   * and the permission can never be granted — the exact failure a
+   * self-hosted user on the default :8787 port hit ("server reachable
+   * but host permission not granted" forever, because the server's CORS
+   * policy let the test succeed without the grant). A portless pattern
+   * matches any port on that scheme+host in both Chrome and Firefox.
    */
   function serverOriginPattern(serverUrl) {
     const parsed = parseUrl(serverUrl);
     if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
       return null;
     }
-    const port = parsed.port ? `:${parsed.port}` : '';
-    return `${parsed.protocol}//${parsed.hostname}${port}/*`;
+    return `${parsed.protocol}//${parsed.hostname}/*`;
   }
 
   function permissionsApi() {
@@ -433,10 +439,12 @@
       return false;
     }
     try {
-      if (typeof perms.contains === 'function' &&
-          (await perms.contains({ origins: [pattern] }))) {
-        return true;
-      }
+      // Call request() directly, with no awaited contains() first:
+      // permissions.request must run inside the user-gesture handler,
+      // and an await before it can spend the transient activation so
+      // the browser rejects without ever showing the prompt. When the
+      // permission is already held, request() resolves true with no
+      // prompt shown.
       return !!(await perms.request({ origins: [pattern] }));
     } catch (e) {
       return false;
