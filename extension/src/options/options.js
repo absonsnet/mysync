@@ -3396,26 +3396,9 @@ class OptionsController {
   }
 
   async captureLocalSnapshot() {
-    const windows = await ext.windows.getAll({ populate: true });
-    const tabs = [];
-    for (const window of windows) {
-      if (window.incognito) continue;
-      for (const tab of window.tabs) {
-        if (!tab.incognito && !this.isRestrictedUrl(tab.url)) {
-          tabs.push({
-            tabId: tab.id,
-            url: tab.url,
-            title: tab.title || '',
-            faviconUrl: MySyncPolicy.sanitizeFaviconUrl(tab.favIconUrl || ''),
-            windowId: tab.windowId,
-            pinned: tab.pinned,
-            discarded: tab.discarded,
-            lastActiveAt: new Date().toISOString()
-          });
-        }
-      }
-    }
-    return tabs;
+    // Shared capture: windows.getAll on desktop, tabs.query on Firefox
+    // for Android (which has no windows API). See shared/policy.js.
+    return MySyncPolicy.captureOpenTabSnapshot(ext);
   }
 
   isRestrictedUrl(url) {

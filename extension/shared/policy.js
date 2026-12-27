@@ -90,6 +90,63 @@
     return parsed && parsed.protocol === 'https:' ? trimmed : '';
   }
 
+  /**
+   * Every open tab, on every platform. Desktop enumerates windows with
+   * populated tabs; Firefox for Android has NO windows API at all
+   * (browser.windows is undefined there), so snapshot capture must fall
+   * back to tabs.query({}), which Android does support. Unguarded
+   * windows.getAll threw on Android and every sync died at the snapshot
+   * step, leaving other devices with days-old mobile tabs. Tabs from
+   * incognito windows carry tab.incognito, so filtering stays correct
+   * on the query path too.
+   */
+  async function listOpenTabs(extApi) {
+    if (extApi && extApi.windows && typeof extApi.windows.getAll === 'function') {
+      const windows = await extApi.windows.getAll({ populate: true });
+      const tabs = [];
+      for (const win of windows || []) {
+        for (const tab of (win && win.tabs) || []) {
+          tabs.push(win && win.incognito ? { ...tab, incognito: true } : tab);
+        }
+      }
+      return tabs;
+    }
+    if (extApi && extApi.tabs && typeof extApi.tabs.query === 'function') {
+      return (await extApi.tabs.query({})) || [];
+    }
+    throw new Error('No tabs API available to capture open tabs');
+  }
+
+  /**
+   * The syncable snapshot entries for the currently open tabs (http/https,
+   * never incognito), in the shape POST /tabs/snapshot expects. Shared by
+   * background, popup and options so the Android fallback cannot diverge.
+   * onTab, when given, observes each included raw tab (cache warming).
+   */
+  async function captureOpenTabSnapshot(extApi, onTab) {
+    const openTabs = await listOpenTabs(extApi);
+    const tabs = [];
+    for (const tab of openTabs) {
+      if (!tab || tab.incognito || isRestrictedUrl(tab.url)) {
+        continue;
+      }
+      if (typeof onTab === 'function') {
+        onTab(tab);
+      }
+      tabs.push({
+        tabId: tab.id,
+        url: tab.url,
+        title: tab.title || '',
+        faviconUrl: sanitizeFaviconUrl(tab.favIconUrl || ''),
+        windowId: tab.windowId,
+        pinned: tab.pinned,
+        discarded: tab.discarded,
+        lastActiveAt: new Date().toISOString()
+      });
+    }
+    return tabs;
+  }
+
   function deviceIdOf(device) {
     if (!device || typeof device !== 'object') {
       return '';
@@ -966,6 +1023,8 @@
     isRestrictedUrl,
     isOpenableUrl,
     sanitizeFaviconUrl,
+    listOpenTabs,
+    captureOpenTabSnapshot,
     mergeRemoteDevices,
     SHARED_LINK_MENU_PREFIX,
     sharedLinkTargets,
