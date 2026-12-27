@@ -5,7 +5,7 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
-## Unreleased
+## [Extension 1.5.4] — 2026-12-27
 
 - Fixed "server reachable but host permission not granted" for
   self-hosted servers on a custom port (default `:8787` included),
