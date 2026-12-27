@@ -5,6 +5,21 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
+## [Unreleased]
+
+- Fixed Firefox for Android sync staleness (mobile tabs showing 1–2 days
+  old on other devices; manual sync failing with `can't access property
+  "getAll", e.windows is undefined`): Firefox for Android has no
+  `windows` API, and unguarded access threw both in snapshot capture
+  (every sync died before uploading current tabs) and in background
+  listener setup (the alarm/message listeners after it never registered,
+  so periodic sync alarms fired into the void). Snapshot capture now
+  falls back to `tabs.query({})` via one shared helper (background,
+  popup, options), window listeners are feature-detected, repeating
+  alarms are kept across background restarts instead of being postponed
+  by clear+recreate on every cold start, and a waking background syncs
+  immediately when tab events are queued or the interval has elapsed.
+
 ## [Extension 1.5.4] — 2026-12-27
 
 - Fixed "server reachable but host permission not granted" for

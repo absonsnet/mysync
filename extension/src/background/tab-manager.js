@@ -166,33 +166,14 @@
 
   async captureCurrentSnapshot() {
     try {
-      const windows = await ext.windows.getAll({ populate: true });
-      const tabs = [];
-
-      for (const window of windows) {
-        if (window.incognito) {
-          continue;
-        }
-        for (const tab of window.tabs) {
-          if (!tab.incognito && !isRestrictedUrl(tab.url)) {
-            this.updateTabCache(tab);
-            tabs.push({
-              tabId: tab.id,
-              url: tab.url,
-              title: tab.title || '',
-              faviconUrl: sanitizeFaviconUrl(tab.favIconUrl || ''),
-              windowId: tab.windowId,
-              pinned: tab.pinned,
-              discarded: tab.discarded,
-              lastActiveAt: new Date().toISOString()
-            });
-          }
-        }
-      }
+      // Shared capture: windows.getAll on desktop, tabs.query on Firefox
+      // for Android (which has no windows API). See policy.js.
+      const tabs = await policy.captureOpenTabSnapshot(ext, (tab) =>
+        this.updateTabCache(tab));
 
       // Store snapshot locally
       await this.storage.setTabSnapshot(tabs);
-      
+
       logger.log(`Captured snapshot of ${tabs.length} tabs`);
       return tabs;
     } catch (error) {
@@ -429,16 +410,14 @@
   // Get current tab statistics
   async getTabStats() {
     try {
-      const windows = await ext.windows.getAll({ populate: true });
-      let totalTabs = 0;
-      let restrictedTabs = 0;
-
-      for (const window of windows) {
-        totalTabs += window.tabs.length;
-        restrictedTabs += window.tabs.filter(tab =>
-          window.incognito || tab.incognito || isRestrictedUrl(tab.url)
-        ).length;
-      }
+      const allTabs = await policy.listOpenTabs(ext);
+      const totalTabs = allTabs.length;
+      const restrictedTabs = allTabs.filter(tab =>
+        tab.incognito || isRestrictedUrl(tab.url)
+      ).length;
+      const windowIds = new Set(
+        allTabs.map((tab) => tab.windowId).filter((id) => id != null)
+      );
 
       const queuedEvents = await this.getQueuedEvents();
 
@@ -447,7 +426,7 @@
         syncableTabs: totalTabs - restrictedTabs,
         restrictedTabs,
         queuedEvents: queuedEvents.length,
-        windows: windows.length
+        windows: windowIds.size
       };
     } catch (error) {
       logger.error('Failed to get tab stats:', error);

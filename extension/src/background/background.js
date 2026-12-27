@@ -96,7 +96,20 @@ class BackgroundService {
       // and caused initialize() to re-run, stacking duplicate listeners.
       void (async () => {
         try {
-          if (await this.syncManager.shouldResync()) {
+          // Wake-up catch-up: a background that was suspended/killed
+          // (Firefox for Android does this aggressively) may hold queued
+          // tab events that never uploaded, and the periodic alarm may
+          // not fire again for a while. Sync now when events are queued,
+          // the chosen interval has elapsed, or it has been over an hour.
+          const cfg = await this.storage.getConfig();
+          const queued = await this.tabManager.getQueuedEvents();
+          const due = cfg.serverUrl && cfg.deviceToken &&
+            cfg.syncEnabled !== false &&
+            (queued.length > 0 ||
+              await this.isSyncDue(cfg) ||
+              await this.syncManager.shouldResync());
+          if (due) {
+            logger.log('Wake-up sync: queued events', queued.length);
             await this.syncManager.performSync({ full: true });
           }
         } catch (e) {
@@ -242,9 +255,18 @@ class BackgroundService {
     this.ext.tabs.onActivated.addListener((activeInfo) => 
       this.handleTabActivated(activeInfo));
 
-    // Window events
-    this.ext.windows.onCreated.addListener(() => this.handleWindowEvent('created'));
-    this.ext.windows.onRemoved.addListener(() => this.handleWindowEvent('removed'));
+    // Window events. Firefox for Android has NO windows API
+    // (browser.windows is undefined): unguarded access here threw during
+    // setup, and because _eventListenersBound was already set, the alarm,
+    // message and storage listeners below were never registered on
+    // Android — periodic sync alarms fired into the void. Guard every
+    // optional API so one missing surface cannot kill the rest.
+    if (this.ext.windows && this.ext.windows.onCreated) {
+      this.ext.windows.onCreated.addListener(() => this.handleWindowEvent('created'));
+    }
+    if (this.ext.windows && this.ext.windows.onRemoved) {
+      this.ext.windows.onRemoved.addListener(() => this.handleWindowEvent('removed'));
+    }
 
     // Extension lifecycle
     this.ext.runtime.onStartup.addListener(() => this.handleStartup());
@@ -321,31 +343,50 @@ class BackgroundService {
     return Math.max(1, Math.min(24 * 60, rounded < 1 ? 1 : rounded));
   }
 
-  async updateSyncSchedule() {
-    const config = await this.storage.getConfig();
-    await this.ext.alarms.clear('periodicSync');
-
-    if (config.syncEnabled === false || !config.serverUrl || !config.deviceToken) {
+  /**
+   * Create a repeating alarm only when it is missing or its period
+   * changed. initialize() runs on every background cold start — on
+   * Firefox for Android that is often — and clear+recreate with a fresh
+   * delay each time perpetually postponed the first firing, so periodic
+   * sync could starve for days while the browser was used in short
+   * bursts. An existing alarm keeps its original schedule.
+   */
+  async ensureRepeatingAlarm(name, periodMinutes) {
+    let existing = null;
+    try {
+      existing = this.ext.alarms.get
+        ? await this.ext.alarms.get(name)
+        : null;
+    } catch (e) {
+      existing = null;
+    }
+    if (existing && existing.periodInMinutes === periodMinutes) {
       return;
     }
-
-    const periodMinutes = this.getPeriodicSyncAlarmMinutes(config.syncInterval);
-    this.ext.alarms.create('periodicSync', {
+    await this.ext.alarms.clear(name);
+    this.ext.alarms.create(name, {
       delayInMinutes: periodMinutes,
       periodInMinutes: periodMinutes
     });
   }
 
-  async updateHeartbeatSchedule() {
-    await this.ext.alarms.clear('serverHeartbeat');
+  async updateSyncSchedule() {
     const config = await this.storage.getConfig();
-    if (!config.serverUrl || !config.deviceToken) {
+    if (config.syncEnabled === false || !config.serverUrl || !config.deviceToken) {
+      await this.ext.alarms.clear('periodicSync');
       return;
     }
-    this.ext.alarms.create('serverHeartbeat', {
-      delayInMinutes: 1,
-      periodInMinutes: 1
-    });
+    const periodMinutes = this.getPeriodicSyncAlarmMinutes(config.syncInterval);
+    await this.ensureRepeatingAlarm('periodicSync', periodMinutes);
+  }
+
+  async updateHeartbeatSchedule() {
+    const config = await this.storage.getConfig();
+    if (!config.serverUrl || !config.deviceToken) {
+      await this.ext.alarms.clear('serverHeartbeat');
+      return;
+    }
+    await this.ensureRepeatingAlarm('serverHeartbeat', 1);
   }
 
   async startFastSyncLoop() {
