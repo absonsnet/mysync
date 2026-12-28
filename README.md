@@ -29,7 +29,7 @@ talks to the server URL you configure: your own machine/VPS, or an
 instance someone you trust operates.
 
 **Status:** in daily use and published in both stores. Current versions:
-extension **1.5.5**, server **1.5.5** (see
+extension **1.5.6**, server **1.5.6** (see
 [docs/CHANGELOG.md](docs/CHANGELOG.md)); the two sides release independently
 (`ext-vX.Y.Z` / `server-vX.Y.Z` tags) and each keeps working with the
 previous version of the other. Data formats are stable within a major

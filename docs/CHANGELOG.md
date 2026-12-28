@@ -7,17 +7,27 @@ Changelog.
 
 ## [Unreleased]
 
+## [Extension 1.5.6] — 2026-12-28
+
 - Purge ("Delete all synced data on server") now gives a real clean
   slate. Before, local bookmarks remained (by design) but the dialog
   never said so, and any later bookmark edit — or an offline device's
   next push — re-uploaded the whole pre-purge tree, silently undoing
-  the deletion. Now the server records the purge version and refuses
-  pre-purge pushes (`409 data_purged`), clients detach their pre-purge
-  local bookmarks (they stay in the browser, unsynced; only bookmarks
-  created or imported after the purge sync), and the dialog states
-  exactly what is deleted — including dedupe backups — with an
-  explicit opt-in checkbox to also delete this browser's local
-  bookmarks, captured into the 30-day bookmark trash first.
+  the deletion. Now clients detach their pre-purge local bookmarks
+  (they stay in the browser, unsynced; only bookmarks created or
+  imported after the purge sync), offline devices learn the purge on
+  their next pull instead of merging or parking a conflict, and the
+  dialog states exactly what is deleted — including dedupe backups —
+  with an explicit opt-in checkbox to also delete this browser's
+  local bookmarks, captured into the 30-day bookmark trash first.
+
+## [Server 1.5.6] — 2026-12-28
+
+- Purge records the purge version; pushes based before the purge are
+  refused with `409 data_purged` instead of being merged, and
+  `GET /bookmarks` carries `purged_version` so offline devices learn
+  the purge on pull. A purged tree can no longer be resurrected by a
+  stale device.
 
 ## [Extension 1.5.5] — 2026-12-27
 
