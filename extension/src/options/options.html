@@ -394,6 +394,24 @@
             </select>
           </div>
 
+          <div class="form-group">
+            <div class="checkbox-group">
+              <input type="checkbox" id="autoRemoveEmptyBookmarkFolders">
+              <label for="autoRemoveEmptyBookmarkFolders">Automatically remove empty bookmark folders</label>
+            </div>
+            <p class="help-text">
+              Off by default, because an empty folder may be intentional. When on, folders left
+              with no bookmarks are removed after bookmark sync and shortly after a local delete
+              or move empties them, cascading upward. Root folders are never removed, a folder
+              you have just created is left alone for 10 minutes, and removed folders are kept
+              in the 30-day restore trash below. The removal syncs to your other devices.
+            </p>
+            <p class="form-actions">
+              <button type="button" class="secondary-btn" id="removeEmptyFoldersBtn">Remove empty folders now</button>
+              <span class="help-text" id="emptyFoldersStatus"></span>
+            </p>
+          </div>
+
           <p class="form-actions">
             <button type="button" class="primary-btn" id="bookmarkSyncNowBtn">Sync bookmarks now</button>
             <span class="help-text" id="bookmarkSyncStatus">—</span>

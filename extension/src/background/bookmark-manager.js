@@ -19,6 +19,17 @@
   const TRASH_MAX_BATCHES = 20;
 
   /**
+   * Empty-folder cleanup grace periods. A folder the user has just created
+   * is usually about to be filled, and a folder emptied by a local delete or
+   * move may be about to be refilled; automatic cleanup must not race either
+   * intention. Manual cleanup ignores grace because the user previewed and
+   * confirmed the exact folders.
+   */
+  const EMPTY_FOLDER_CREATED_GRACE_MS = 10 * 60 * 1000;
+  const EMPTY_FOLDER_EMPTIED_GRACE_MS = 60 * 1000;
+  const EMPTY_FOLDER_GRACE_KEY = 'bookmarkEmptyFolderGrace';
+
+  /**
    * Native root ids are fixed per browser, so match on those rather than on
    * position under the root: Chrome has three roots and Firefox four, in a
    * different order, and pairing them by index put Chrome's bookmarks bar
@@ -428,6 +439,7 @@
        * the upload lands, so an edit made *during* a push is not marked synced.
        */
       this._dirtyToken = 0;
+      this._emptyFolderCleanupTimer = null;
     }
 
     _withSyncLock(fn) {
@@ -449,6 +461,10 @@
       if (this._applyingTimer) {
         clearTimeout(this._applyingTimer);
         this._applyingTimer = null;
+      }
+      if (this._emptyFolderCleanupTimer) {
+        clearTimeout(this._emptyFolderCleanupTimer);
+        this._emptyFolderCleanupTimer = null;
       }
       this._applying = false;
       this._editDuringApply = false;
@@ -603,13 +619,38 @@
       this._listenersAttached = true;
       const b = this.ext.bookmarks;
       const onChange = () => this.scheduleDebounce();
-      b.onCreated.addListener(onChange);
-      b.onRemoved.addListener((id) => {
+      b.onCreated.addListener((id, bookmark) => {
+        if (!this._applying) {
+          void this._noteBookmarkCreated(id, bookmark).catch((e) =>
+            logger.warn('Empty-folder grace record failed', e));
+        }
+        onChange();
+      });
+      b.onRemoved.addListener((id, removeInfo) => {
+        if (!this._applying && removeInfo && removeInfo.parentId != null) {
+          void this._setEmptyFolderGrace(
+            removeInfo.parentId, EMPTY_FOLDER_EMPTIED_GRACE_MS
+          ).catch((e) => logger.warn('Empty-folder grace record failed', e));
+        }
         void this.onNativeRemoved(id);
         onChange();
       });
       b.onChanged.addListener(onChange);
-      b.onMoved.addListener(onChange);
+      b.onMoved.addListener((id, moveInfo) => {
+        if (!this._applying && moveInfo) {
+          if (moveInfo.oldParentId != null &&
+              String(moveInfo.oldParentId) !== String(moveInfo.parentId)) {
+            void this._setEmptyFolderGrace(
+              moveInfo.oldParentId, EMPTY_FOLDER_EMPTIED_GRACE_MS
+            ).catch((e) => logger.warn('Empty-folder grace record failed', e));
+          }
+          if (moveInfo.parentId != null) {
+            void this._clearEmptyFolderGrace([moveInfo.parentId]).catch((e) =>
+              logger.warn('Empty-folder grace clear failed', e));
+          }
+        }
+        onChange();
+      });
     }
 
     async onNativeRemoved(nativeId) {
@@ -646,6 +687,329 @@
       }
     }
 
+    _isFolderNode(node) {
+      if (!node || node.url) {
+        return false;
+      }
+      if (node.type) {
+        return node.type === 'folder';
+      }
+      // Chrome folders carry a children array (possibly empty); bookmarks
+      // and separators do not. Firefox also exposes type:'folder' above.
+      return Array.isArray(node.children);
+    }
+
+    async _getEmptyFolderGrace() {
+      const raw = await this.storage.get(EMPTY_FOLDER_GRACE_KEY, {});
+      const now = Date.now();
+      const grace = {};
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [id, until] of Object.entries(raw)) {
+          const expiry = Number(until);
+          if (Number.isFinite(expiry) && expiry > now) {
+            grace[String(id)] = expiry;
+          }
+        }
+      }
+      return grace;
+    }
+
+    async _setEmptyFolderGrace(nativeId, durationMs) {
+      if (nativeId == null || ROOT_SLOT_BY_NATIVE[String(nativeId)]) {
+        return;
+      }
+      const grace = await this._getEmptyFolderGrace();
+      const id = String(nativeId);
+      grace[id] = Math.max(grace[id] || 0, Date.now() + durationMs);
+      await this.storage.set(EMPTY_FOLDER_GRACE_KEY, grace);
+    }
+
+    async _clearEmptyFolderGrace(nativeIds) {
+      const grace = await this._getEmptyFolderGrace();
+      let changed = false;
+      for (const nativeId of nativeIds || []) {
+        if (Object.prototype.hasOwnProperty.call(grace, String(nativeId))) {
+          delete grace[String(nativeId)];
+          changed = true;
+        }
+      }
+      if (changed) {
+        await this.storage.set(EMPTY_FOLDER_GRACE_KEY, grace);
+      }
+    }
+
+    async _noteBookmarkCreated(nativeId, bookmark) {
+      if (bookmark && bookmark.parentId != null) {
+        await this._clearEmptyFolderGrace([bookmark.parentId]);
+      }
+      if (this._isFolderNode(bookmark)) {
+        await this._setEmptyFolderGrace(nativeId, EMPTY_FOLDER_CREATED_GRACE_MS);
+      }
+    }
+
+    /**
+     * Collect folders with zero descendants. A folder containing only
+     * empty subfolders is itself empty, so nested shells cascade in one
+     * pass. Permanent roots are never candidates; any descendant at all
+     * (bookmark, separator, or other node) preserves its ancestors.
+     */
+    _collectEmptyFolders(tree, grace, ignoreGrace) {
+      const candidates = [];
+      const now = Date.now();
+      const visit = (node, path, isRootLevel) => {
+        if (!node) {
+          return false;
+        }
+        const children = Array.isArray(node.children) ? node.children : [];
+        const title = node.title || '';
+        const here = path ? `${path} / ${title}` : title;
+        let hasContent = false;
+        for (const child of children) {
+          if (visit(child, here, false)) {
+            hasContent = true;
+          }
+        }
+        const nativeId = node.id != null ? String(node.id) : '';
+        const graceProtected = !ignoreGrace && grace &&
+          Number(grace[nativeId]) > now;
+        if (!isRootLevel && nativeId && nativeId !== '0' &&
+            !ROOT_SLOT_BY_NATIVE[nativeId] && this._isFolderNode(node) &&
+            !hasContent && !graceProtected) {
+          candidates.push({
+            id: nativeId,
+            parentId: node.parentId != null ? String(node.parentId) : null,
+            title,
+            path: here
+          });
+        }
+        // Content means anything that is not itself an empty folder:
+        // bookmarks, separators, and folders holding either. A
+        // grace-protected empty folder also counts, so removing an
+        // ancestor shell cannot delete it indirectly.
+        return hasContent || graceProtected || !this._isFolderNode(node);
+      };
+      const roots = tree && tree[0] && Array.isArray(tree[0].children)
+        ? tree[0].children : [];
+      for (const root of roots) {
+        visit(root, '', true);
+      }
+      return candidates;
+    }
+
+    /** Preview every empty folder, including grace-protected ones. */
+    async previewEmptyFolders() {
+      return this._withSyncLock(async () => {
+        if (!this.hasBookmarksAPI()) {
+          return { count: 0, folders: [] };
+        }
+        const tree = await this.ext.bookmarks.getTree();
+        const folders = this._collectEmptyFolders(tree, {}, true);
+        return { count: folders.length, folders };
+      });
+    }
+
+    _emptyFolderCleanupAllowed(config, manual) {
+      if (manual) {
+        return true;
+      }
+      // Download-only is the one mode automatic cleanup must not run
+      // in: the next pull would recreate every folder it removed.
+      // With sync disabled it still cleans locally and leaves the
+      // deletion dirty for whenever sync is re-enabled.
+      return config.autoRemoveEmptyBookmarkFolders === true &&
+        config.bookmarkSyncDirection !== 'download_only';
+    }
+
+    /**
+     * Remove empty folders while the sync lock is held. Deletions are
+     * recorded by UUID in pendingEmptyFolderDeletions until a push lands:
+     * that record is what lets a legitimate folder-only deletion (even
+     * most of a tree made of empty shells) past the subset-push guard,
+     * while unexplained missing bookmarks still trip it. The full-tree
+     * push then propagates the deletion like any other; a folder another
+     * device has since filled merges back with its contents.
+     */
+    async _removeEmptyFoldersLocked(opts) {
+      const manual = !!(opts && opts.manual);
+      if (!this.hasBookmarksAPI()) {
+        return { removed: 0, folders: [] };
+      }
+      const config = await this.storage.getConfig();
+      if (!this._emptyFolderCleanupAllowed(config, manual)) {
+        return { removed: 0, folders: [], skipped: true };
+      }
+      const tree = await this.ext.bookmarks.getTree();
+      const grace = manual ? {} : await this._getEmptyFolderGrace();
+      let candidates = this._collectEmptyFolders(tree, grace, manual);
+      if (opts && Array.isArray(opts.ids)) {
+        const wanted = new Set(opts.ids.map(String));
+        candidates = candidates.filter((folder) => wanted.has(folder.id));
+      }
+      if (candidates.length === 0) {
+        return { removed: 0, folders: [] };
+      }
+
+      const candidateIds = new Set(candidates.map((folder) => folder.id));
+      const topmost = candidates.filter(
+        (folder) => !candidateIds.has(folder.parentId)
+      );
+      await this._trashSubtrees(topmost.map((folder) => folder.id));
+
+      const removedIds = new Set();
+      const wasApplying = this._applying;
+      this._applying = true;
+      try {
+        for (const folder of topmost) {
+          try {
+            await this.ext.bookmarks.removeTree(folder.id);
+            // Every candidate in this shell went with the topmost folder.
+            const stack = [folder.id];
+            const childrenByParent = new Map();
+            for (const candidate of candidates) {
+              if (!childrenByParent.has(candidate.parentId)) {
+                childrenByParent.set(candidate.parentId, []);
+              }
+              childrenByParent.get(candidate.parentId).push(candidate.id);
+            }
+            while (stack.length > 0) {
+              const id = stack.pop();
+              removedIds.add(id);
+              for (const childId of childrenByParent.get(id) || []) {
+                stack.push(childId);
+              }
+            }
+          } catch (e) {
+            logger.warn('Empty-folder remove failed', e);
+          }
+        }
+      } finally {
+        if (wasApplying) {
+          this._applying = true;
+        } else if (removedIds.size > 0) {
+          // Hold the echo guard briefly past the removals, as apply does:
+          // onRemoved events arrive a tick after removeTree resolves and
+          // must not be mistaken for a fresh user edit (or record grace
+          // for a parent this cleanup just emptied).
+          this._applying = true;
+          this._editDuringApply = false;
+          if (this._applyingTimer) {
+            clearTimeout(this._applyingTimer);
+          }
+          this._applyingTimer = setTimeout(() => {
+            this._applyingTimer = null;
+            this._applying = false;
+            void this._checkDirtyAfterApply().catch((e) =>
+              logger.warn('Bookmark post-cleanup dirty check', e));
+          }, 3000);
+        } else {
+          this._applying = false;
+        }
+      }
+      const removed = candidates.filter((folder) => removedIds.has(folder.id));
+      if (removed.length === 0) {
+        return { removed: 0, folders: [] };
+      }
+
+      const maps = await this.storage.getBookmarkIdMaps();
+      const nativeToUUID = { ...(maps.nativeToUUID || {}) };
+      const uuidToNative = { ...(maps.uuidToNative || {}) };
+      const slotOverride = { ...(maps.slotOverride || {}) };
+      const removedUUIDs = [];
+      for (const folder of removed) {
+        const uuid = nativeToUUID[folder.id];
+        if (uuid && !isRootUUID(uuid)) {
+          removedUUIDs.push(String(uuid));
+          if (String(uuidToNative[uuid]) === folder.id) {
+            delete uuidToNative[uuid];
+          }
+          delete slotOverride[uuid];
+        }
+        delete nativeToUUID[folder.id];
+      }
+      await this.storage.setBookmarkIdMaps({ nativeToUUID, uuidToNative, slotOverride });
+      await this._clearEmptyFolderGrace(removed.map((folder) => folder.id));
+
+      const st = await this.storage.getBookmarkSyncState();
+      const pending = new Set(
+        (Array.isArray(st.pendingEmptyFolderDeletions)
+          ? st.pendingEmptyFolderDeletions : []).map(String)
+      );
+      for (const uuid of removedUUIDs) {
+        pending.add(uuid);
+      }
+      this._dirtyToken++;
+      await this.storage.setBookmarkSyncState({
+        pendingEmptyFolderDeletions: [...pending].slice(-20000),
+        localDirty: true
+      });
+      logger.info('Removed', removed.length, 'empty bookmark folder(s)');
+      return { removed: removed.length, folders: removed };
+    }
+
+    /**
+     * Manual cleanup (previewed/confirmed in options) or an automatic
+     * pass. Pushes immediately when this browser is allowed to upload;
+     * otherwise the deletion stays dirty for the next permitted sync.
+     */
+    async removeEmptyFolders(opts) {
+      return this._withSyncLock(async () => {
+        const result = await this._removeEmptyFoldersLocked(opts || {});
+        if (result.removed > 0) {
+          const config = await this.storage.getConfig();
+          if (config.bookmarkSyncEnabled !== false &&
+              config.bookmarkSyncDirection !== 'download_only' &&
+              config.serverUrl && config.deviceToken) {
+            await this._pushLocked();
+          }
+        }
+        return result;
+      });
+    }
+
+    /**
+     * A folder deleted here as empty may have been filled on another
+     * device before the deletion pushed. The three-way merge deletes the
+     * folder node (absent locally, present in base) but keeps the new
+     * child, whose parent would then be missing. Restore any pending
+     * empty-folder deletion that merged content still references.
+     */
+    _restoreFilledEmptyFolders(nodes, referenceNodes, pendingIds) {
+      const pending = new Set((pendingIds || []).map(String));
+      if (pending.size === 0) {
+        return nodes;
+      }
+      const out = [...(nodes || [])];
+      const present = new Set(out.map((n) => String(n.id)));
+      const reference = indexById(referenceNodes || []);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const node of [...out]) {
+          const parentId = node && node.parentId != null ? String(node.parentId) : '';
+          if (parentId && pending.has(parentId) && !present.has(parentId) &&
+              reference.has(parentId)) {
+            out.push(reference.get(parentId));
+            present.add(parentId);
+            changed = true;
+          }
+        }
+      }
+      return out;
+    }
+
+    _scheduleEmptyFolderCleanup() {
+      if (this._emptyFolderCleanupTimer) {
+        clearTimeout(this._emptyFolderCleanupTimer);
+      }
+      // Wait out the emptied-folder grace period: if the user refills the
+      // folder, the pass finds it non-empty and does nothing.
+      this._emptyFolderCleanupTimer = setTimeout(() => {
+        this._emptyFolderCleanupTimer = null;
+        void this.removeEmptyFolders({ manual: false }).catch((e) =>
+          logger.warn('Automatic empty-folder cleanup failed', e));
+      }, EMPTY_FOLDER_EMPTIED_GRACE_MS + 1000);
+    }
+
     scheduleDebounce() {
       if (this._applying) {
         // Possibly our own apply echo, possibly a user edit landing during
@@ -667,6 +1031,9 @@
       this._dirtyToken++;
       await this.storage.setBookmarkSyncState({ localDirty: true });
       const c = await this.storage.getConfig();
+      if (this._emptyFolderCleanupAllowed(c, false)) {
+        this._scheduleEmptyFolderCleanup();
+      }
       if (c.bookmarkSyncEnabled === false) {
         return;
       }
@@ -722,6 +1089,15 @@
         // its lastServerVersion stayed stale and the *next* push was rejected as
         // a conflict. pull() now merges in that case instead of skipping.
         await this._pullLocked();
+      }
+      // Pre-existing empty folders (including ones a same-version pull
+      // never re-applied) clean up once sync settles. Grace-protected
+      // folders survive; the deletion push is part of this same run.
+      if (this._emptyFolderCleanupAllowed(c, false)) {
+        const cleaned = await this._removeEmptyFoldersLocked({ manual: false });
+        if (cleaned.removed > 0) {
+          await this._pushLocked();
+        }
       }
     }
 
@@ -1047,7 +1423,20 @@
       const baseHasContent = (st.lastServerNodes || []).some(
         (n) => n && !isRootUUID(n.id)
       );
-      if (!bodyHasContent && baseHasContent) {
+      // Empty-folder cleanup deletions are explicit (toggle or confirmed
+      // manual pass) and recorded until this push lands; they are the one
+      // legitimate way a tree can shrink to roots-only or by more than
+      // half in a single upload.
+      const pendingEmptyDeletions = new Set(
+        (Array.isArray(st.pendingEmptyFolderDeletions)
+          ? st.pendingEmptyFolderDeletions : []).map(String)
+      );
+      const baseContentNodes = (st.lastServerNodes || []).filter(
+        (n) => n && !isRootUUID(n.id)
+      );
+      const rootsOnlyExplained = baseContentNodes.length > 0 &&
+        baseContentNodes.every((n) => pendingEmptyDeletions.has(String(n.id)));
+      if (!bodyHasContent && baseHasContent && !rootsOnlyExplained) {
         await this.storage.setBookmarkSyncState({
           lastError: 'roots_only_push_blocked'
         });
@@ -1069,9 +1458,13 @@
           const tomb = tombstoneSetOf(st.bookmarkTombstones);
           const present = new Set((body.nodes || []).map((n) => String(n.id)));
           const missing = baseContent.filter(
-            (n) => !present.has(String(n.id)) && !tomb.has(String(n.id))
+            (n) => !present.has(String(n.id)) && !tomb.has(String(n.id)) &&
+              !pendingEmptyDeletions.has(String(n.id))
           );
-          const judged = baseContent.filter((n) => !tomb.has(String(n.id)));
+          const judged = baseContent.filter(
+            (n) => !tomb.has(String(n.id)) &&
+              !pendingEmptyDeletions.has(String(n.id))
+          );
           if (judged.length >= 10 && missing.length > judged.length / 2) {
             await this.storage.setBookmarkSyncState({
               lastError: 'subset_push_blocked',
@@ -1113,9 +1506,15 @@
         // own and would otherwise clear the mid-flight dirty flag.
         await this._applyGuarded(v, stored, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
       }
+      const currentState = await this.storage.getBookmarkSyncState();
+      const remainingPendingEmpty = (
+        Array.isArray(currentState.pendingEmptyFolderDeletions)
+          ? currentState.pendingEmptyFolderDeletions : []
+      ).filter((id) => !pendingEmptyDeletions.has(String(id)));
       await this.storage.setBookmarkSyncState({
         lastServerVersion: v,
         lastServerNodes: snapshotNodes(stored),
+        pendingEmptyFolderDeletions: remainingPendingEmpty,
         // Edits that landed while the upload was in flight are not covered by
         // it; leaving the flag set makes the next sync pick them up instead of
         // silently dropping them until the user touches a bookmark again.
@@ -1218,7 +1617,9 @@
       const { nodes: raw, stats } = mergeNodeTrees(
         st.lastServerNodes || null, ours, serverNodes, tombstones
       );
-      const merged = this._sanitizeNodes(raw);
+      const merged = this._sanitizeNodes(this._restoreFilledEmptyFolders(
+        raw, serverNodes, st.pendingEmptyFolderDeletions
+      ));
       logger.info('Bookmark conflict merged automatically', stats);
       try {
         const res = await this.api.putBookmarks({
@@ -1256,7 +1657,9 @@
       const { nodes: raw, stats } = mergeNodeTrees(
         st.lastServerNodes || null, ours, liveServerNodes, dead
       );
-      const merged = this._sanitizeNodes(raw);
+      const merged = this._sanitizeNodes(this._restoreFilledEmptyFolders(
+        raw, liveServerNodes, st.pendingEmptyFolderDeletions
+      ));
       logger.info('Bookmark pull merged with local edits', stats);
       const body = { base_version: serverVersion, nodes: merged };
       let res;
@@ -1284,12 +1687,21 @@
         stored = filterTombstoned(stored, await this._rememberTombstones(res.tombstones));
       }
       await this._applyGuarded(v, stored, { deleteOrphans: (await this._deletePolicy()) === 'match_server' });
+      const pendingAtStart = new Set(
+        (Array.isArray(st.pendingEmptyFolderDeletions)
+          ? st.pendingEmptyFolderDeletions : []).map(String)
+      );
+      const currentState = await this.storage.getBookmarkSyncState();
       await this.storage.setBookmarkSyncState({
         lastServerVersion: v,
         lastServerNodes: snapshotNodes(stored),
+        pendingEmptyFolderDeletions: (
+          Array.isArray(currentState.pendingEmptyFolderDeletions)
+            ? currentState.pendingEmptyFolderDeletions : []
+        ).filter((id) => !pendingAtStart.has(String(id))),
         localDirty: this._dirtyToken !== token,
         lastSyncedAt: Date.now(),
-        ...((await this.storage.getBookmarkSyncState()).pendingConflict
+        ...(currentState.pendingConflict
           ? {}
           : { lastError: null, pendingConflict: null })
       });
@@ -1868,11 +2280,17 @@
         }
       }
       if (nodes.length === 0) {
+        const cleaned = await this._removeEmptyFoldersLocked({ manual: false });
         await this.storage.setBookmarkSyncState({
           lastServerVersion: version,
           lastServerNodes: [],
-          lastSyncedAt: Date.now()
+          lastSyncedAt: Date.now(),
+          localDirty: cleaned.removed > 0
         });
+        if (cleaned.removed > 0) {
+          void this.push().catch((e) =>
+            logger.warn('Bookmark empty-folder cleanup push', e));
+        }
         return;
       }
 
@@ -2154,6 +2572,14 @@
         });
         return;
       }
+      // Automatic empty-folder cleanup runs only on a clean apply: a
+      // guard-parked sweep means the tree needs a human, not another
+      // deletion pass. The merge base below stays the server tree as
+      // applied (empty folders included); the cleanup deletion is the
+      // local change the follow-up push propagates.
+      const cleaned = sweepError
+        ? { removed: 0 }
+        : await this._removeEmptyFoldersLocked({ manual: false });
       await this.storage.setBookmarkSyncState({
         lastServerVersion: version,
         // The merge base for the next conflict: what the server held at this
@@ -2164,12 +2590,12 @@
         // A completed sweep resolves any conflict an earlier blocked
         // sweep parked; a still-blocked sweep keeps its parked conflict.
         ...(sweepError ? {} : { pendingConflict: null }),
-        localDirty: legacy.changed
+        localDirty: legacy.changed || cleaned.removed > 0
       });
-      if (legacy.changed) {
-        // The server still holds the placeholder roots; upload the corrected
-        // tree once so other devices never see them again.
-        void this.push().catch((e) => logger.warn('Bookmark legacy-root push', e));
+      if (legacy.changed || cleaned.removed > 0) {
+        // The server still holds the placeholder roots / empty folders;
+        // upload the corrected tree once so other devices converge.
+        void this.push().catch((e) => logger.warn('Bookmark post-apply push', e));
       }
     }
 
@@ -2282,6 +2708,12 @@
           const here = path ? `${path}/${node.title || ''}` : node.title || '';
           if (node.url) {
             items.push({ title: node.title || '', url: node.url, path });
+          } else if (this._isFolderNode(node) &&
+                     !ROOT_SLOT_BY_NATIVE[String(node.id)]) {
+            // Folder structure is part of the undo record: an empty
+            // folder removed by cleanup must be restorable as a folder,
+            // not vanish because it held no URLs.
+            items.push({ title: node.title || '', url: null, path, kind: 'folder' });
           }
           for (const c of node.children || []) {
             flatten(c, here);
@@ -2342,14 +2774,43 @@
           parentId,
           title: `Restored bookmarks ${new Date().toLocaleDateString()}`
         });
+        // Recreate the captured folder structure under the restore
+        // folder. Folder items carry their parent path; URL items carry
+        // the folder chain they sat in. Paths are title chains joined
+        // with '/', as captured.
+        const folderByPath = new Map([['', String(folder.id)]]);
+        const ensurePath = async (path) => {
+          const key = path || '';
+          if (folderByPath.has(key)) {
+            return folderByPath.get(key);
+          }
+          const cut = key.lastIndexOf('/');
+          const parentPath = cut >= 0 ? key.slice(0, cut) : '';
+          const title = cut >= 0 ? key.slice(cut + 1) : key;
+          const parentId = await ensurePath(parentPath);
+          const created = await this.ext.bookmarks.create({ parentId, title });
+          folderByPath.set(key, String(created.id));
+          return String(created.id);
+        };
         for (const batch of batches) {
           for (const it of batch.items || []) {
             try {
-              await this.ext.bookmarks.create({
-                parentId: String(folder.id),
-                title: it.title,
-                url: it.url
-              });
+              if (it.kind === 'folder' || !it.url) {
+                const parentId = await ensurePath(it.path || '');
+                const created = await this.ext.bookmarks.create({
+                  parentId,
+                  title: it.title || ''
+                });
+                const ownPath = it.path ? `${it.path}/${it.title || ''}` : (it.title || '');
+                folderByPath.set(ownPath, String(created.id));
+              } else {
+                const parentId = await ensurePath(it.path || '');
+                await this.ext.bookmarks.create({
+                  parentId,
+                  title: it.title,
+                  url: it.url
+                });
+              }
               restored++;
             } catch (e) {
               restoreFailed++;

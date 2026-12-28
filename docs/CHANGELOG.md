@@ -7,6 +7,20 @@ Changelog.
 
 ## [Unreleased]
 
+- Empty bookmark folder cleanup: Settings → Bookmarks gains
+  "Automatically remove empty bookmark folders" (off by default) and a
+  "Remove empty folders now" button with a count/path preview and
+  confirmation. Automatic cleanup runs after a clean bookmark sync
+  apply and shortly after a local delete/move empties a folder,
+  cascading upward; root folders are never removed, folders created in
+  the last 10 minutes (or emptied in the last minute) are left alone,
+  and removed folder structure is captured into the 30-day bookmark
+  trash. Deletions sync like any other bookmark change, including
+  folder-only deletions larger than the subset-push guard would
+  otherwise allow; a folder another device has since filled keeps its
+  new contents. This matches the server dedupe page, which already
+  removes folders its own removals empty.
+
 ## [Extension 1.5.6] — 2026-12-28
 
 - Purge ("Delete all synced data on server") now gives a real clean
