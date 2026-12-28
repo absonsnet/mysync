@@ -195,6 +195,11 @@ type BookmarksResponse struct {
 	// them back. Always present (possibly empty) so clients can tell
 	// "server knows tombstones, none for you" from an older server.
 	Tombstones []string `json:"tombstones"`
+	// PurgedVersion is additive: the bookmark version at which the
+	// account was last purged (0 = never). A client whose recorded
+	// version predates it holds the pre-purge tree; it must detach
+	// that tree instead of pushing/merging it back.
+	PurgedVersion int64 `json:"purged_version"`
 }
 
 // BookmarksPutRequest replaces the entire tree when base_version matches.
@@ -217,7 +222,10 @@ type BookmarksConflictResponse struct {
 	// Tombstones mirrors BookmarksResponse: a client merging from a
 	// conflict needs the same do-not-resurrect list as a plain GET.
 	Tombstones []string `json:"tombstones"`
-	Hint       string   `json:"hint,omitempty"`
+	// PurgedVersion mirrors BookmarksResponse. When Error is
+	// "data_purged" the push predates a purge and must not be merged.
+	PurgedVersion int64  `json:"purged_version"`
+	Hint          string `json:"hint,omitempty"`
 }
 
 // HistoryVisit is an aggregated "visit" session derived from tab_history.

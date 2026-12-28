@@ -747,6 +747,33 @@
       // duplicate id the sanitiser would silently drop.
       ({ nativeToUUID, uuidToNative } = repairIdMaps(nativeToUUID, uuidToNative));
 
+      // Detached pre-purge bookmarks never upload again (see
+      // StorageManager.resetDerivedState): editing one must not resurrect
+      // the purged tree. A detached folder is exported only as a shell
+      // when it contains non-detached (new/imported) content, so that
+      // content keeps its place; detached leaves and empty detached
+      // folders are skipped entirely. Roots are never detached.
+      const detached = new Set(
+        typeof this.storage.getDetachedBookmarkNativeIds === 'function'
+          ? await this.storage.getDetachedBookmarkNativeIds() : []);
+      const exportable = new Set();
+      if (detached.size > 0) {
+        const judge = (nodes, isRootLevel) => {
+          let any = false;
+          for (const n of nodes || []) {
+            if (!n) continue;
+            const childAny = n.children ? judge(n.children, false) : false;
+            const keep = isRootLevel || !detached.has(String(n.id)) || childAny;
+            if (keep && n.id != null) {
+              exportable.add(String(n.id));
+              any = true;
+            }
+          }
+          return any;
+        };
+        judge(tree[0].children, true);
+      }
+
       const visit = (nodes, _depth) => {
         if (!nodes) return;
         for (let i = 0; i < nodes.length; i++) {
@@ -757,6 +784,9 @@
             continue;
           }
           const nid = String(n.id);
+          if (detached.size > 0 && !exportable.has(nid)) {
+            continue;
+          }
           let uuid = nativeToUUID[nid];
           if (!uuid) {
             uuid = newUUID();
@@ -950,6 +980,19 @@
           throw e;
         }
         const serverVersion = raw && raw.version != null ? Number(raw.version) || 0 : 0;
+        const purgedVersion = Number(raw && raw.purged_version) || 0;
+        if (purgedVersion > 0 && purgedVersion > (st.purgedVersion || 0) &&
+            (st.lastServerVersion || 0) < purgedVersion &&
+            (st.lastSyncedAt != null || (st.lastServerVersion || 0) > 0)) {
+          // This profile synced before the purge and lost its id maps
+          // since; its local tree is the pre-purge tree, not a fresh
+          // import. Detach it and abort this push. A never-synced
+          // profile falls through: importing a backup into a clean
+          // profile and pairing it is the fresh-restart path, and its
+          // tree must upload.
+          await this._learnPurge(purgedVersion);
+          return;
+        }
         const tombstones = await this._rememberTombstones(raw && raw.tombstones);
         if (serverVersion > 0) {
           const split = this._splitTombstoned(raw.nodes, tombstones);
@@ -966,9 +1009,11 @@
           const ours = this._sanitizeNodes(filterTombstoned(built.nodes, tombstones));
           let nodes;
           if (serverNodes.length === 0) {
-            // Server tree is empty at a nonzero version (purged): upload
-            // ours at that version. Merging against an empty tree with a
-            // base would read every root as remotely deleted.
+            // Server tree is empty at a nonzero version: upload ours at
+            // that version. Ours excludes detached pre-purge bookmarks,
+            // so after a purge this uploads only new/imported content.
+            // Merging against an empty tree with a base would read every
+            // root as remotely deleted.
             nodes = ours;
           } else {
             const merged = mergeNodeTrees(
@@ -1089,6 +1134,12 @@
      *   or parked for the user).
      */
     async _handle409(conflict, body) {
+      if (conflict && conflict.error === 'data_purged') {
+        // Never merge a pre-purge tree back, whatever the conflict
+        // preference says: the purge was an explicit deletion.
+        await this._learnPurge(Number(conflict.purged_version) || 0);
+        return null;
+      }
       const tombstones = await this._rememberTombstones(conflict && conflict.tombstones);
       const cfg = await this.storage.getConfig();
       const act = cfg.bookmarkConflictAction || 'auto_merge';
@@ -1252,6 +1303,26 @@
       return policy || c.bookmarkDeletePolicy || 'match_server';
     }
 
+    /**
+     * This profile just learned the account was purged at purgedVersion
+     * (via GET, a 409, or first-sync adopt) while still holding the
+     * pre-purge tree. Detach that tree and reset to the empty baseline
+     * at the purge version instead of merging/pushing it back to life
+     * or parking a bulk-delete conflict. Local bookmarks stay in the
+     * browser; only post-purge creations/imports sync from here.
+     */
+    async _learnPurge(purgedVersion) {
+      logger.info('Bookmark purge learned at version', purgedVersion,
+        '; detaching pre-purge local tree');
+      await this.storage.resetDerivedState({
+        clearPairing: false,
+        bookmarkBaseline: 'empty-server',
+        bookmarkVersion: purgedVersion,
+        purgedVersion,
+        historyImport: 'mark-current'
+      });
+    }
+
     async pull() {
       return this._withSyncLock(() => this._pullLocked());
     }
@@ -1271,6 +1342,23 @@
       const split = this._splitTombstoned(raw.nodes, tombstones);
       const nodes = split.live;
       const st = await this.storage.getBookmarkSyncState();
+      const purgedVersion = Number(raw && raw.purged_version) || 0;
+      if (purgedVersion > 0 && purgedVersion > (st.purgedVersion || 0) &&
+          (st.lastServerVersion || 0) < purgedVersion &&
+          (st.lastSyncedAt != null || (st.lastServerVersion || 0) > 0)) {
+        // Offline for the purge: our base predates it, so the local tree
+        // is the deleted tree. Detach it; then, if another device has
+        // already built a post-purge tree, apply that (without sweeping
+        // the detached local copies).
+        await this._learnPurge(purgedVersion);
+        if (version > purgedVersion && nodes.length > 0) {
+          await this._applyGuarded(version, raw.nodes || [], {
+            deleteOrphans: false,
+            tombstones
+          });
+        }
+        return;
+      }
       const parkedSweep =
         st.pendingConflict &&
         (st.lastError === 'bulk_delete_blocked' || st.lastError === 'id_space_diverged');

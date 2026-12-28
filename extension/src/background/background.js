@@ -806,6 +806,8 @@ class BackgroundService {
           await this.resetDerivedState({
             clearPairing: message.clearPairing === true,
             bookmarkBaseline: message.bookmarkBaseline,
+            bookmarkVersion: message.bookmarkVersion,
+            purgedVersion: message.purgedVersion,
             historyImport: message.historyImport,
             lastServerError: message.lastServerError || null,
             restartSchedules: message.clearPairing !== true
@@ -1578,10 +1580,19 @@ class BackgroundService {
     if (type === 'data_purged') {
       // Another device purged the account. Reset derived state with an
       // empty-server baseline instead of syncing: an immediate sync/bookmark
-      // push would resurrect the purged history and bookmark tree.
+      // push would resurrect the purged history and bookmark tree. The
+      // reset also detaches the local pre-purge bookmarks so a later edit
+      // cannot re-upload them; they stay in this browser, unsynced.
+      let bookmarkVersion = 0;
+      try {
+        const evt = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : rawPayload;
+        bookmarkVersion = Number(evt && evt.bookmark_version) || 0;
+      } catch (e) { /* older server: pull/409 paths still guard */ }
       await this.resetDerivedState({
         clearPairing: false,
         bookmarkBaseline: 'empty-server',
+        bookmarkVersion,
+        purgedVersion: bookmarkVersion,
         historyImport: 'mark-current',
         restartSchedules: true
       });

@@ -57,9 +57,19 @@ func (r *Router) purgeSyncedData(w http.ResponseWriter, req *http.Request) {
 		writeError(w, "Database error", http.StatusInternalServerError)
 		return
 	}
-	if _, err := tx.Exec(
-		`UPDATE bookmark_state SET version = version + 1, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`,
-		userID); err != nil {
+	// Stamp purged_version with the new version: any client whose base
+	// predates it still holds the pre-purge tree, and its next push must
+	// be refused (409 data_purged) instead of merged back to life. This
+	// is what makes the clean slate stick for devices that were offline
+	// and never saw the realtime data_purged event.
+	var bookmarkVersion int64
+	if err := tx.QueryRow(
+		`UPDATE bookmark_state
+		 SET version = version + 1, purged_version = version + 1,
+		     updated_at = CURRENT_TIMESTAMP
+		 WHERE user_id = ?
+		 RETURNING version`,
+		userID).Scan(&bookmarkVersion); err != nil {
 		log.Printf("purgeSyncedData: bookmark_state bump: %v", err)
 		writeError(w, "Database error", http.StatusInternalServerError)
 		return
@@ -97,10 +107,12 @@ func (r *Router) purgeSyncedData(w http.ResponseWriter, req *http.Request) {
 	}
 
 	r.notifyUser(userID, fmt.Sprintf(
-		`{"type":"data_purged","device_id":%q,"version":%d}`, deviceID, newVersion))
+		`{"type":"data_purged","device_id":%q,"version":%d,"bookmark_version":%d}`,
+		deviceID, newVersion, bookmarkVersion))
 
 	writeJSON(w, map[string]interface{}{
-		"message":        "Synced server data deleted",
-		"server_version": newVersion,
+		"message":          "Synced server data deleted",
+		"server_version":   newVersion,
+		"bookmark_version": bookmarkVersion,
 	})
 }
