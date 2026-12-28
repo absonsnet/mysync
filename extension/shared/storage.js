@@ -65,6 +65,11 @@
       bookmarkLocalWinsAcknowledged: false,
       /** match_server (remove locals missing from server) | keep_local */
       bookmarkDeletePolicy: 'match_server',
+      /**
+       * Remove folders left with no bookmarks after sync/local edits.
+       * Default off: intentionally empty folders are legitimate.
+       */
+      autoRemoveEmptyBookmarkFolders: false,
       /** When true (default), after sync recover gaps using browser history API. */
       historyBackfillEnabled: true,
       /** Whether to sync history (GET /history cache + browser history backfill). */
@@ -842,7 +847,8 @@
     ]);
     const booleanFields = new Set([
       'syncEnabled', 'enableRealtime', 'bookmarkSyncEnabled',
-      'bookmarkLocalWinsAcknowledged', 'historyBackfillEnabled',
+      'bookmarkLocalWinsAcknowledged', 'autoRemoveEmptyBookmarkFolders',
+      'historyBackfillEnabled',
       'historySyncEnabled', 'enableNotifications', 'sharedLinkAutoOpen'
     ]);
     const numberFields = new Set(['syncInterval', 'lastTokenRefreshAttemptAt']);

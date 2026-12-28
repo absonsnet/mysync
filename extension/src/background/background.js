@@ -763,6 +763,33 @@ class BackgroundService {
           break;
         }
 
+        case 'BOOKMARK_EMPTY_FOLDERS_PREVIEW': {
+          if (!this.bookmarkManager || !this.bookmarkManager.hasBookmarksAPI()) {
+            sendResponse({ success: false, error: 'Bookmarks API is not available in this browser.' });
+            break;
+          }
+          const preview = await this.bookmarkManager.previewEmptyFolders();
+          sendResponse({ success: true, ...preview });
+          break;
+        }
+
+        case 'BOOKMARK_REMOVE_EMPTY_FOLDERS': {
+          if (!this.bookmarkManager || !this.bookmarkManager.hasBookmarksAPI()) {
+            sendResponse({ success: false, error: 'Bookmarks API is not available in this browser.' });
+            break;
+          }
+          try {
+            const result = await this.bookmarkManager.removeEmptyFolders({
+              manual: true,
+              ids: Array.isArray(message.ids) ? message.ids : undefined
+            });
+            sendResponse({ success: true, removed: result.removed, folders: result.folders });
+          } catch (e) {
+            sendResponse({ success: false, error: (e && e.message) || 'Empty-folder cleanup failed' });
+          }
+          break;
+        }
+
         case 'BOOKMARK_TRASH_SUMMARY': {
           const summary = this.bookmarkManager
             ? await this.bookmarkManager.trashSummary()

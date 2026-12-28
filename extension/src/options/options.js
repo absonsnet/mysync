@@ -161,6 +161,9 @@ class OptionsController {
       bookmarkConflictAction: document.getElementById('bookmarkConflictAction'),
       bookmarkAutoResolution: document.getElementById('bookmarkAutoResolution'),
       bookmarkDeletePolicy: document.getElementById('bookmarkDeletePolicy'),
+      autoRemoveEmptyBookmarkFolders: document.getElementById('autoRemoveEmptyBookmarkFolders'),
+      removeEmptyFoldersBtn: document.getElementById('removeEmptyFoldersBtn'),
+      emptyFoldersStatus: document.getElementById('emptyFoldersStatus'),
       bookmarkSyncNowBtn: document.getElementById('bookmarkSyncNowBtn'),
       bookmarkSyncStatus: document.getElementById('bookmarkSyncStatus'),
       bookmarkConflictBox: document.getElementById('bookmarkConflictBox'),
@@ -610,6 +613,8 @@ class OptionsController {
     this.elements.bookmarkConflictAction?.addEventListener('change', () => this.saveBookmarkSettings());
     this.elements.bookmarkAutoResolution?.addEventListener('change', () => this.saveBookmarkSettings());
     this.elements.bookmarkDeletePolicy?.addEventListener('change', () => this.saveBookmarkSettings());
+    this.elements.autoRemoveEmptyBookmarkFolders?.addEventListener('change', () => this.saveBookmarkSettings());
+    this.elements.removeEmptyFoldersBtn?.addEventListener('click', () => this.removeEmptyFoldersNow());
     this.elements.bookmarkSyncNowBtn?.addEventListener('click', () => this.performBookmarkSyncNow());
     this.elements.bookmarkUseServerBtn?.addEventListener('click', () => this.resolveBookmarkFromUI('use_server'));
     this.elements.bookmarkUseLocalBtn?.addEventListener('click', () => this.resolveBookmarkFromUI('use_local'));
@@ -774,6 +779,11 @@ class OptionsController {
     }
     if (this.elements.bookmarkDeletePolicy) {
       this.elements.bookmarkDeletePolicy.value = config.bookmarkDeletePolicy || 'match_server';
+    }
+    if (this.elements.autoRemoveEmptyBookmarkFolders) {
+      // Default off: only an explicit true enables automatic cleanup.
+      this.elements.autoRemoveEmptyBookmarkFolders.checked =
+        config.autoRemoveEmptyBookmarkFolders === true;
     }
     await this.refreshBookmarkConflictUI();
     await this.refreshLocalWinsNotice();
@@ -3527,7 +3537,9 @@ class OptionsController {
       bookmarkSyncDirection: this.elements.bookmarkSyncDirection?.value || 'bidirectional',
       bookmarkConflictAction: this.elements.bookmarkConflictAction?.value || 'auto_merge',
       bookmarkAutoResolution: this.elements.bookmarkAutoResolution?.value || 'server_wins',
-      bookmarkDeletePolicy: this.elements.bookmarkDeletePolicy?.value || 'match_server'
+      bookmarkDeletePolicy: this.elements.bookmarkDeletePolicy?.value || 'match_server',
+      autoRemoveEmptyBookmarkFolders:
+        this.elements.autoRemoveEmptyBookmarkFolders?.checked === true
     };
     // Keep the Sync tab checkbox in sync with the Bookmarks tab toggle
     if (this.elements.enableBookmarkSync) {
@@ -4026,8 +4038,8 @@ class OptionsController {
       box.style.display = 'block';
       const when = sum.newestAt ? new Date(sum.newestAt).toLocaleString() : 'recently';
       this.elements.bookmarkTrashSummary.textContent =
-        `${sum.items} bookmark(s) were removed by sync (most recently ${when}). ` +
-        'They can be restored for 30 days.';
+        `${sum.items} bookmark/folder item(s) were removed by sync or cleanup ` +
+        `(most recently ${when}). They can be restored for 30 days.`;
     } catch (e) {
       box.style.display = 'none';
     }
@@ -4037,7 +4049,7 @@ class OptionsController {
     try {
       const r = await ext.runtime.sendMessage({ type: 'BOOKMARK_RESTORE_TRASH' });
       if (r && r.success) {
-        this.showNotification(`Restored ${r.restored} bookmark(s) into a new folder`);
+        this.showNotification(`Restored ${r.restored} bookmark/folder item(s) into a new folder`);
       } else {
         this.showNotification((r && r.error) || 'Could not restore');
       }
@@ -4086,6 +4098,55 @@ class OptionsController {
       parts.push(`paused — server rate limit, retrying in ${Math.ceil(pausedFor / 1000)}s`);
     }
     el.textContent = parts.join(' · ') || '—';
+  }
+
+  async removeEmptyFoldersNow() {
+    const status = this.elements.emptyFoldersStatus;
+    try {
+      const preview = await ext.runtime.sendMessage({
+        type: 'BOOKMARK_EMPTY_FOLDERS_PREVIEW'
+      });
+      if (!preview || preview.success !== true) {
+        throw new Error((preview && preview.error) || 'No response from background');
+      }
+      if (!preview.count) {
+        if (status) status.textContent = 'No empty folders found.';
+        this.showNotification('No empty bookmark folders found');
+        return;
+      }
+      const sample = (preview.folders || []).slice(0, 8)
+        .map((folder) => `• ${folder.path || folder.title || '(untitled folder)'}`)
+        .join('\n');
+      const more = preview.count > 8 ? `\n…and ${preview.count - 8} more.` : '';
+      const ok = confirm(
+        `Remove ${preview.count} empty bookmark folder(s) from this browser?\n\n` +
+        `${sample}${more}\n\n` +
+        'Root folders are never removed. Removed folders are kept in the ' +
+        '30-day restore trash, and the removal syncs to your other devices ' +
+        'when bookmark upload is enabled.'
+      );
+      if (!ok) {
+        if (status) status.textContent = `${preview.count} empty folder(s) found; nothing removed.`;
+        return;
+      }
+      const result = await ext.runtime.sendMessage({
+        type: 'BOOKMARK_REMOVE_EMPTY_FOLDERS',
+        ids: (preview.folders || []).map((folder) => folder.id)
+      });
+      if (!result || result.success !== true) {
+        throw new Error((result && result.error) || 'No response from background');
+      }
+      if (status) {
+        status.textContent = `Removed ${result.removed} empty folder(s).`;
+      }
+      this.showNotification(`Removed ${result.removed} empty bookmark folder(s)`);
+      await this.refreshBookmarkTrashBox();
+      await this.refreshBookmarkStatusLine();
+      await this.refreshLocalBookmarkTree();
+    } catch (e) {
+      if (status) status.textContent = '';
+      this.showNotification(`Empty-folder cleanup failed: ${(e && e.message) || e}`);
+    }
   }
 
   async performBookmarkSyncNow() {
@@ -4617,11 +4678,13 @@ class OptionsController {
         const here = path ? `${path}/${node.title || ''}` : (node.title || '');
         if (node.url) {
           items.push({ title: node.title || '', url: node.url, path });
+        } else if (Array.isArray(node.children) || node.type === 'folder') {
+          items.push({ title: node.title || '', url: null, path, kind: 'folder' });
         }
         for (const c of node.children || []) flatten(c, here);
       };
       for (const root of roots) {
-        for (const child of root.children || []) flatten(child, root.title || '');
+        for (const child of root.children || []) flatten(child, '');
       }
       if (items.length > 0) {
         const trash = await this.storage.get('bookmarkTrash', []);
