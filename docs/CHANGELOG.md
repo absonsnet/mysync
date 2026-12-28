@@ -5,7 +5,7 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
-## [Unreleased]
+## [Extension 1.5.7] — 2026-12-28
 
 - Empty bookmark folder cleanup: Settings → Bookmarks gains
   "Automatically remove empty bookmark folders" (off by default) and a
