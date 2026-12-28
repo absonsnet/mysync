@@ -643,10 +643,12 @@ class BackgroundService {
           // Explicit manual sync runs even when automatic sync is disabled.
           const tabResult = await this.syncManager.performSync({ full: true, manual: true });
           Object.assign(result, tabResult);
-          // Sync bookmarks if enabled and paired and the tab sync did not
-          // fail outright; result carries error/skipped/bookmarksSynced so
-          // the UI toast can report partial or skipped syncs honestly.
-          if (!tabResult.error && !tabResult.skipped &&
+          // Sync bookmarks if enabled and paired, even when the tab
+          // sync failed: the data types are isolated, so a tab failure
+          // must not block bookmarks (or vice versa). Result carries
+          // error/skipped/bookmarksSynced so the UI toast can report
+          // partial or skipped syncs honestly.
+          if (!tabResult.skipped &&
               config.serverUrl && config.deviceToken &&
               config.bookmarkSyncEnabled !== false && this.bookmarkManager && this.bookmarkManager.hasBookmarksAPI()) {
             try {
@@ -1623,6 +1625,13 @@ class BackgroundService {
         historyImport: 'mark-current',
         restartSchedules: true
       });
+      return;
+    }
+    if (type === 'tab_change') {
+      // Another device's tabs changed: pull remote tabs even inside
+      // the 30s throttle, or the device list stays stale until the
+      // next periodic interval.
+      await this.syncManager.performSync({ forceRemote: true });
       return;
     }
     if (type === 'history_cleared') {

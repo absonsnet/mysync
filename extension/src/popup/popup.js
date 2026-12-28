@@ -1216,7 +1216,9 @@ class PopupController {
           return;
         }
         if (r.error) {
-          this.showError('Sync failed: ' + r.error);
+          this.showError(r.partial || r.snapshotSynced
+            ? `Tabs synced (${r.snapshotCount ?? 0}), but part of sync failed: ${r.error}`
+            : 'Sync failed: ' + r.error);
           return;
         }
         if (r.skipped) {
@@ -1229,7 +1231,9 @@ class PopupController {
           this.showError('Tabs synced, but bookmark sync failed. See Settings for details.');
           return;
         }
-        this.showSuccessToast('Sync complete');
+        this.showSuccessToast(r.snapshotCount != null
+          ? `Sync complete: ${r.snapshotCount} tabs`
+          : 'Sync complete');
         return;
       }
       this.hideLoading();

@@ -3304,7 +3304,9 @@ class OptionsController {
           this.showStatus('error',
             `Server is rate limiting this device. Sync resumes automatically in ${secs}s.`);
         } else if (r.error) {
-          this.showStatus('error', `Sync failed: ${r.error}`);
+          this.showStatus('error', r.partial || r.snapshotSynced
+            ? `Tabs synced (${r.snapshotCount ?? 0}), but part of sync failed: ${r.error}`
+            : `Sync failed: ${r.error}`);
         } else if (r.skipped) {
           this.showStatus('error', r.disabled
             ? 'Sync is disabled in Settings.'
@@ -3314,7 +3316,9 @@ class OptionsController {
             ? MySyncPolicy.authStateMessage(r.authState)
             : `Tabs synced, but bookmark sync failed${r.bookmarkError ? ': ' + r.bookmarkError : '.'}`);
         } else {
-          this.showNotification('Sync complete');
+          this.showNotification(r.snapshotCount != null
+            ? `Sync complete: ${r.snapshotCount} tabs`
+            : 'Sync complete');
         }
         await this.updateHistoryView();
         await this.updateSyncStatusPanel({ forceServerHealth: true });

@@ -286,7 +286,15 @@
       lastServerError: null,
       /** 'expired' | 'revoked' | 'invalid' | null — see MySyncPolicy. */
       authState: null,
-      lastAuthFailureAt: null
+      lastAuthFailureAt: null,
+      /**
+       * A purge/reset deleted this device's live tabs server-side, so the
+       * next sync must upload a tab snapshot even if the tabs look
+       * unchanged locally. Persisted (not just in-memory) because a
+       * device can learn of the purge through a storage-only reset
+       * (bookmark pull/409) or while its background is suspended.
+       */
+      snapshotUploadPending: false
     });
   }
 
@@ -730,7 +738,13 @@
       // other reset clears it.
       authState: options.authState || null,
       lastAuthFailureAt: options.authState ? new Date(now).toISOString() : null,
-      rateLimitedUntil: 0
+      rateLimitedUntil: 0,
+      // The reset means the server no longer holds this device's live
+      // tabs (purge) or this pairing is new (revoke/disconnect): the
+      // next sync must upload a snapshot regardless of the in-memory
+      // unchanged-tabs signature, which a storage-only reset cannot
+      // clear. Cleared by SyncManager only after an upload lands.
+      snapshotUploadPending: true
     });
     // Backfill watermark: without this, the offline-gap backfill would
     // re-upload browser history from before the reset.

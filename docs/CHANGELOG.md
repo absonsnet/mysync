@@ -5,6 +5,22 @@ separately (plain semver each; `ext-vX.Y.Z` / `server-vX.Y.Z` tags — see
 [RELEASING.md](RELEASING.md)). Format loosely follows Keep a
 Changelog.
 
+## [Unreleased]
+
+- Extension: live tabs upload again after a purge/reset. A device that
+  learned of the purge through the bookmark pull/409 path only reset
+  storage, so the in-memory unchanged-tabs signature survived and
+  automatic syncs skipped the snapshot upload while the server held
+  none of its tabs (other devices kept showing 0 tabs). Resets now
+  persist a pending-snapshot flag that forces the next sync to upload
+  regardless of signature, cleared only after the upload lands; the
+  bookmark purge path also clears in-memory tab state. Sync parts
+  (queued events, snapshot, remote pull, history, bookmarks) are now
+  failure-isolated with honest partial status, the snapshot 409 retry
+  uses the conflict body's server version instead of guessing from an
+  incremental pull, realtime tab changes bypass the remote-pull
+  throttle, and manual sync reports the uploaded tab count.
+
 ## [Extension 1.5.7] — 2026-12-28
 
 - Empty bookmark folder cleanup: Settings → Bookmarks gains
