@@ -1733,6 +1733,22 @@
         purgedVersion,
         historyImport: 'mark-current'
       });
+      // This reset bypasses the background reset wrapper, so clear the
+      // in-memory tab state it would have cleared: a surviving
+      // unchanged-tabs signature made automatic syncs skip the snapshot
+      // upload while the server held none of this device's tabs, and a
+      // stale tab cache could queue close events for purged tabs. The
+      // persisted snapshotUploadPending flag covers contexts where
+      // these managers are not reachable.
+      const service = this.service || {};
+      if (service.syncManager &&
+          typeof service.syncManager.invalidateSnapshot === 'function') {
+        service.syncManager.invalidateSnapshot();
+      }
+      if (service.tabManager &&
+          typeof service.tabManager.resetInMemory === 'function') {
+        service.tabManager.resetInMemory();
+      }
     }
 
     async pull() {

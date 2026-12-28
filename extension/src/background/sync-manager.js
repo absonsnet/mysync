@@ -27,6 +27,8 @@
     this._lastRemoteTabsAt = 0;
     /** When true, doSync must not skip snapshot/history/remote throttles. */
     this._forceFullSync = false;
+    /** When true, doSync must pull remote tabs even inside the throttle. */
+    this._forceRemoteSync = false;
     /** Last rate-limit deadline written to storage, to avoid redundant writes. */
     this._persistedRateLimitUntil = 0;
   }
@@ -71,10 +73,25 @@
     this._lastHistoryCacheAt = 0;
     this._lastRemoteTabsAt = 0;
     this._forceFullSync = false;
+    this._forceRemoteSync = false;
     this._persistedRateLimitUntil = 0;
     if (this.apiClient) {
       this.apiClient.observedServerEpoch = null;
     }
+  }
+
+  /**
+   * Forget the unchanged-tabs signature and pull throttles without
+   * disturbing an in-flight sync. For storage-only resets (a device
+   * learning of a purge via the bookmark pull/409 path), where the
+   * full background reset wrapper never runs: without this, automatic
+   * syncs keep skipping the snapshot upload because the tabs look
+   * unchanged, while the server holds none of them.
+   */
+  invalidateSnapshot() {
+    this._lastSnapshotSignature = null;
+    this._lastRemoteTabsAt = 0;
+    this._lastHistoryCacheAt = 0;
   }
 
   async queueSync() {
@@ -165,11 +182,23 @@
     // throttle-skip. Force the full path while authState is set.
     const priorState = await this.storage.getSyncState();
     this._forceFullSync = options.full === true || !!(priorState && priorState.authState);
+    this._forceRemoteSync = options.forceRemote === true;
 
     logger.log('Starting sync...');
 
     try {
       const result = await this.doSync();
+      // Core upload failures (queued events / snapshot) fail the sync
+      // honestly even though the other parts ran and may have landed:
+      // route through the failure persistence below with the partial
+      // result attached. Remote/history failures are recorded in
+      // result.errors but do not fail a good upload.
+      if (result._coreError) {
+        const coreError = result._coreError;
+        delete result._coreError;
+        coreError._syncResult = result;
+        throw coreError;
+      }
 
       // Reset backoff on successful sync, and drop any retry queued by an
       // earlier failure — it would otherwise fire on top of the normal loop.
@@ -201,6 +230,14 @@
           typeof this.backgroundService.updateIconBadge === 'function') {
         void this.backgroundService.updateIconBadge();
       }
+      // Secondary parts (remote pull / history cache) failed or were
+      // throttled: the upload landed, but schedule one follow-up so the
+      // other devices' tabs actually arrive instead of waiting for the
+      // next periodic interval.
+      if ((result.errors && (result.errors.remote || result.errors.history)) ||
+          result.remotePullDeferred) {
+        this.scheduleRetry(31000);
+      }
 
       logger.log('Sync completed successfully:', result);
       return result;
@@ -229,16 +266,35 @@
         authState = null;
       }
       const prior = await this.storage.getSyncState();
-      const httpAnswered = !!(error && (error.statusCode || error.status || authState));
+      // Partial sync: some core parts landed before/after the failure
+      // (doSync isolates events/snapshot/remote/history). An authed
+      // upload landing proves the pairing, so it clears authState even
+      // though another part failed.
+      const partialResult = (error && error._syncResult) || null;
+      const authedLanded = !!(partialResult &&
+        (partialResult.snapshotSynced || partialResult.eventsSynced > 0));
+      if (authedLanded) {
+        authState = null;
+      }
+      const httpAnswered = authedLanded ||
+        !!(error && (error.statusCode || error.status || authState));
       const failureState = {
         lastServerError: authState && policy.authStateMessage
           ? policy.authStateMessage(authState)
           : (error && error.message) || 'Sync failed',
         lastHeartbeatAt: new Date().toISOString(),
-        authState: staleAuthFailure
+        authState: staleAuthFailure || authedLanded
           ? null
           : authState || (prior && prior.authState) || null
       };
+      if (partialResult) {
+        failureState.lastSyncResult = partialResult;
+        failureState.lastServerVersion = this.lastServerVersion || 0;
+        if (authedLanded) {
+          this.lastSyncTime = new Date();
+          failureState.lastSyncTime = this.lastSyncTime.toISOString();
+        }
+      }
       if (httpAnswered) {
         // The server answered: reachable, failure counter reset.
         failureState.serverReachable = true;
@@ -276,14 +332,17 @@
       this.scheduleRetry(Math.max(this.syncBackoffMs, serverWait));
 
       return {
+        ...(partialResult || {}),
         error: failureState.lastServerError,
         code: (error && error.code) || null,
         authState: failureState.authState,
+        partial: authedLanded,
         rateLimited: !!(error && error.rateLimited),
         retryAfterMs: serverWait
       };
     } finally {
       this._forceFullSync = false;
+      this._forceRemoteSync = false;
     }
   }
 
@@ -303,11 +362,29 @@
   }
 
   async doSync() {
+    // Each part (queued events, snapshot, remote pull, history) is
+    // isolated: one part failing must not block the others. Core
+    // upload failures (events/snapshot) are recorded in result.errors
+    // and surfaced via _coreError so _performSync can persist an
+    // honest partial failure; remote/history failures are recorded
+    // only. Before this, a queued-events failure aborted the sync
+    // before the snapshot step and live tabs never uploaded.
     const result = {
       snapshotSynced: false,
+      snapshotCount: 0,
       eventsSynced: 0,
       remoteTabs: 0,
-      quotaStatus: null
+      quotaStatus: null,
+      errors: {}
+    };
+    const recordError = (part, error, core) => {
+      result.errors[part] = (error && error.message) || String(error);
+      if (core && !result._coreError) {
+        result._coreError = error instanceof Error
+          ? error
+          : new Error(result.errors[part]);
+      }
+      logger.warn(`[MySync:sync] ${part} failed:`, error);
     };
 
     // Cheap: the epoch rides on response headers, so this is just a comparison.
@@ -320,41 +397,51 @@
     // has a client occurred_at from slightly earlier, so the server would
     // treat every event as strictly older than the row we just wrote — endless
     // "conflict" history and lost navigation (e.g. Google before Kmart).
-    const queuedEvents = await this.tabManager.getQueuedEvents();
-    const nQueued = queuedEvents.length;
+    let queuedEvents = [];
+    let nQueued = 0;
     /** When true, tab events were POSTed and ack'd this pass — skip chrome.history backfill to avoid duplicate rows. */
     let skipHistoryBackfillThisSync = false;
-    if (nQueued > 0) {
-      // Chunked upload: one poison event or an oversized batch must not
-      // fail every sync before snapshot/remote/history ever run.
-      // Acknowledged chunks are removed as they land; a failing chunk
-      // aborts the sync with earlier progress kept.
-      const CHUNK = 100;
-      let totalApplied = 0;
-      let totalFailed = 0;
-      for (let at = 0; at < queuedEvents.length; at += CHUNK) {
-        const chunk = queuedEvents.slice(at, at + CHUNK);
-        const eventsResponse = await this.apiClient.uploadEvents({ events: chunk });
-        totalApplied += eventsResponse.appliedCount || 0;
-        this.updateServerVersion(eventsResponse.serverVersion);
-        const failedEvents = eventsResponse.failedEvents || [];
-        if (failedEvents.length > 0) {
-          const keepIndexes = failedEvents.filter((f) => f.retryable).map((f) => f.index);
-          await this.tabManager.removeUploadedEvents(chunk, keepIndexes);
-          totalFailed += failedEvents.length;
-          skipHistoryBackfillThisSync = true;
-        } else if (eventsResponse.acknowledged) {
-          await this.tabManager.removeUploadedEvents(chunk, []);
-          skipHistoryBackfillThisSync = true;
+    try {
+      queuedEvents = await this.tabManager.getQueuedEvents();
+      nQueued = queuedEvents.length;
+      if (nQueued > 0) {
+        // Chunked upload: one poison event or an oversized batch must not
+        // fail every sync before snapshot/remote/history ever run.
+        // Acknowledged chunks are removed as they land; a failing chunk
+        // stops the events step with earlier progress kept.
+        const CHUNK = 100;
+        let totalApplied = 0;
+        let totalFailed = 0;
+        for (let at = 0; at < queuedEvents.length; at += CHUNK) {
+          const chunk = queuedEvents.slice(at, at + CHUNK);
+          const eventsResponse = await this.apiClient.uploadEvents({ events: chunk });
+          totalApplied += eventsResponse.appliedCount || 0;
+          result.eventsSynced = totalApplied;
+          this.updateServerVersion(eventsResponse.serverVersion);
+          const failedEvents = eventsResponse.failedEvents || [];
+          if (failedEvents.length > 0) {
+            const keepIndexes = failedEvents.filter((f) => f.retryable).map((f) => f.index);
+            await this.tabManager.removeUploadedEvents(chunk, keepIndexes);
+            totalFailed += failedEvents.length;
+            skipHistoryBackfillThisSync = true;
+          } else if (eventsResponse.acknowledged) {
+            await this.tabManager.removeUploadedEvents(chunk, []);
+            skipHistoryBackfillThisSync = true;
+          }
+        }
+        result.eventsSynced = totalApplied;
+        if (totalFailed > 0) {
+          result.eventsFailed = totalFailed;
+          logger.warn('[MySync:sync] server failed some events; retryable kept in queue', {
+            failed: totalFailed
+          });
         }
       }
-      result.eventsSynced = totalApplied;
-      if (totalFailed > 0) {
-        result.eventsFailed = totalFailed;
-        logger.warn('[MySync:sync] server failed some events; retryable kept in queue', {
-          failed: totalFailed
-        });
-      }
+
+    } catch (error) {
+      // Isolated: a queued-events failure (poison batch, network)
+      // must not block the snapshot/remote/history steps below.
+      recordError('events', error, true);
     }
 
     const eventsApplied = result.eventsSynced;
@@ -362,16 +449,26 @@
     // Step 2: Full tab snapshot. Uses base_version so another device's newer
     // state can reject; on 409 we pull and retry. Must run *after* events so
     // event apply order matches client navigation order.
-    const snapshot = await this.tabManager.captureCurrentSnapshot();
     let snapshotDidUpload = false;
-    {
+    try {
+      const snapshot = await this.tabManager.captureCurrentSnapshot();
+      result.snapshotCount = snapshot.length;
       // An empty snapshot is a real state (all syncable tabs closed, or only
       // incognito/restricted tabs open): upload it explicitly with
       // allow_empty so the server clears this device's live tabs instead of
       // showing stale ones forever.
       const sig = this.computeSnapshotSignature(snapshot);
+      // A purge/reset deleted this device's live tabs server-side: the
+      // persisted pending flag forces an upload even when the tabs look
+      // unchanged and the in-memory signature survived the reset (a
+      // device learning of the purge via the bookmark pull/409 path
+      // only resets storage). Without it, automatic syncs skipped the
+      // snapshot forever and other devices kept showing 0 tabs.
+      const syncState = await this.storage.getSyncState();
+      const uploadPending = !!(syncState && syncState.snapshotUploadPending);
       const skipSnapshot =
         !this._forceFullSync &&
+        !uploadPending &&
         nQueued === 0 &&
         this._lastSnapshotSignature != null &&
         sig === this._lastSnapshotSignature;
@@ -389,18 +486,27 @@
           result.snapshotSynced = true;
           result.quotaStatus = snapshotResponse.quotaStatus || snapshotResponse.quota_status || null;
           this.updateServerVersion(snapshotResponse?.server_version || snapshotResponse?.serverVersion);
+          if (uploadPending) {
+            await this.storage.setSyncState({ snapshotUploadPending: false });
+          }
           if (typeof logger !== 'undefined' && logger.log) {
             logger.log('Snapshot uploaded:', snapshotResponse);
           }
         }
         this._lastSnapshotSignature = sig;
       }
+    } catch (error) {
+      // Isolated: snapshot failure (capture or upload) must not block
+      // the remote pull or history steps below. The pending flag, if
+      // set, stays set so the next sync retries the upload.
+      recordError('snapshot', error, true);
     }
 
     // Step 3: Download remote tabs (incremental when we already have a cache).
     // Throttle idle syncs: other devices rarely need sub‑30s refresh.
     const needRemote =
       this._forceFullSync ||
+      this._forceRemoteSync ||
       nQueued > 0 ||
       eventsApplied > 0 ||
       snapshotDidUpload ||
@@ -434,11 +540,19 @@
           }
         }
       } catch (error) {
-        // Don't fail entire sync if remote tabs fetch fails
-        logger.warn('Failed to fetch remote tabs:', error);
+        // Don't fail entire sync if remote tabs fetch fails, but record
+        // it: a silently stale device list is how "mobile tabs never
+        // arrive" hides.
+        recordError('remote', error, false);
       }
-    } else if (typeof logger !== 'undefined' && logger.info) {
-      logger.info('[MySync:sync] doSync: skip GET /tabs/current (throttled, nothing new to pull)');
+    } else {
+      // Throttled pull: _performSync schedules a follow-up so a
+      // realtime-triggered sync inside the throttle window does not
+      // leave the device list stale until the next periodic interval.
+      result.remotePullDeferred = true;
+      if (typeof logger !== 'undefined' && logger.info) {
+        logger.info('[MySync:sync] doSync: skip GET /tabs/current (throttled, nothing new to pull)');
+      }
     }
 
     // Step 4: Cache recent /history for the options page. Throttle: opening one
@@ -463,15 +577,19 @@
           await this.storage.setHistoryEventsCache(hist.items || []);
           logger.info('[MySync:history] doSync:cache updated', n, 'row(s) from GET /history');
         } catch (e) {
-          logger.warn('[MySync:history] doSync: cache refresh failed', e);
+          recordError('history', e, false);
         }
       } else if (typeof logger !== 'undefined' && logger.info) {
         logger.info('[MySync:sync] doSync: skip GET /history (throttled, no new events this sync)');
       }
 
-      await this.maybeBackfillBrowserHistory({
-        skipBecauseTabQueueFlushed: skipHistoryBackfillThisSync
-      });
+      try {
+        await this.maybeBackfillBrowserHistory({
+          skipBecauseTabQueueFlushed: skipHistoryBackfillThisSync
+        });
+      } catch (e) {
+        recordError('history', e, false);
+      }
     } else if (typeof logger !== 'undefined' && logger.info) {
       logger.info('[MySync:sync] doSync: skip history (historySyncEnabled=false)');
     }
@@ -681,6 +799,18 @@
       }
 
       logger.warn('Snapshot rejected (version conflict); pulling latest and retrying');
+      // The conflict body carries the exact current server version.
+      // Guessing it from device versions in an incremental pull fails
+      // when the pull returns no devices (stale cursor at/past every
+      // device version, e.g. after a purge reset the stored cursor
+      // while this in-memory one stayed high): the retry then repeats
+      // the same wrong base and 409s forever, so tabs never upload.
+      const conflictVersion = Number(
+        error.body && (error.body.server_version ?? error.body.serverVersion)
+      );
+      let retryBase = Number.isFinite(conflictVersion) && conflictVersion > 0
+        ? conflictVersion
+        : 0;
       try {
         const sincePull = await this.getSinceVersionForRemoteTabPull(previousServerVersion);
         const remote = await this.apiClient.getCurrentTabs(sincePull);
@@ -688,11 +818,20 @@
           await this.mergeRemoteTabs(remote.devices, sincePull);
           this.updateServerVersion(this.getMaxVersion(remote.devices, previousServerVersion));
         }
+        const pullVersion = Number(remote && (remote.server_version ?? remote.serverVersion));
+        if (Number.isFinite(pullVersion) && pullVersion > retryBase) {
+          retryBase = pullVersion;
+        }
       } catch (pullError) {
         logger.warn('Failed to pull latest after 409:', pullError);
       }
+      if (retryBase > 0) {
+        // The server version is authoritative even when it is behind
+        // our stale cursor; updateServerVersion only moves forward.
+        this.lastServerVersion = retryBase;
+      }
 
-      return await tryUpload(this.lastServerVersion || 0);
+      return await tryUpload(retryBase || this.lastServerVersion || 0);
     }
   }
 
