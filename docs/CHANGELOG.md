@@ -7,7 +7,9 @@ Changelog.
 
 ## [Unreleased]
 
-- Extension: live tabs upload again after a purge/reset. A device that
+## [Extension 1.5.8] — 2026-12-28
+
+- Live tabs upload again after a purge/reset. A device that
   learned of the purge through the bookmark pull/409 path only reset
   storage, so the in-memory unchanged-tabs signature survived and
   automatic syncs skipped the snapshot upload while the server held
