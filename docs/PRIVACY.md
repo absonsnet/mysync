@@ -88,10 +88,17 @@ extension options, and pause sync entirely.
   quota (100 MB by default).
 - **Delete synced history:** options → "Delete synced history on server…"
   removes server-stored history for your account (all devices).
-- **Delete all synced data:** options → "Delete all synced data on
-  server…" (purge) removes server-stored tabs, bookmarks, and history for
-  your account. Your account and paired devices remain; your browsers'
-  local bookmarks/history are untouched, and sync resumes from new changes.
+- **Delete all synced data:** options → Advanced → "Delete all synced
+  data on server…" (purge) removes everything stored on the server for
+  your account: bookmark tree, tab snapshots, synced history, queued
+  sent links, bookmark tombstones, and dedupe backups (download those
+  first if you may need them). Your account and paired devices remain.
+  Bookmarks/history in your browsers are not deleted; existing local
+  bookmarks are detached from sync so they cannot re-upload and undo
+  the purge, and only bookmarks created or imported afterwards sync.
+  The purge dialog also offers an explicit opt-in to delete this
+  browser's local bookmarks too (captured into the 30-day bookmark
+  trash first).
 - **Revoke a device:** options → device list → Revoke. The device is
   disconnected immediately and its token stops working.
 - **Disconnect:** signs this browser out and clears its local sync state.

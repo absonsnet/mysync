@@ -236,6 +236,9 @@
       lastServerNodes: null,
       /** UUIDs the server has reported deleted; never re-uploaded. */
       bookmarkTombstones: [],
+      /** Bookmark version at which the account was last purged, as last
+       *  seen by this profile (0 = never / not yet learned). */
+      purgedVersion: 0,
       /** Raw 409 body when action is prompt */
       pendingConflict: null
     });
@@ -450,6 +453,7 @@
       'receivedSharedLinks',
       'sharedLinkNotificationUrls',
       'serverEpoch',
+      'detachedBookmarkNativeIds',
       'lastExtensionActivityAt',
       'browserHistoryImported'
     ]);
@@ -562,6 +566,42 @@
   }
 
   /**
+   * Native ids of every non-root local bookmark right now. Used at purge
+   * time to detach the pre-purge tree from sync (see resetDerivedState).
+   * Returns [] when the bookmarks API is unavailable (e.g. a context
+   * without the permission): detachment then simply has nothing to record,
+   * and the server purge guard still blocks pre-purge pushes.
+   */
+  async snapshotLocalBookmarkNativeIds() {
+    try {
+      if (!ext.bookmarks || typeof ext.bookmarks.getTree !== 'function') {
+        return [];
+      }
+      const tree = await ext.bookmarks.getTree();
+      const ids = [];
+      const walk = (nodes, depth) => {
+        for (const n of nodes || []) {
+          if (!n) continue;
+          // depth 0 = browser root, depth 1 = root folders (toolbar etc.);
+          // neither is detachable content.
+          if (depth > 1 && n.id != null) ids.push(String(n.id));
+          if (n.children) walk(n.children, depth + 1);
+        }
+      };
+      walk(tree, 0);
+      return ids;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  /** Native ids detached by a purge; excluded from uploads. */
+  async getDetachedBookmarkNativeIds() {
+    const ids = await this.get('detachedBookmarkNativeIds', []);
+    return Array.isArray(ids) ? ids.map(String) : [];
+  }
+
+  /**
    * THE full reset of server-derived state, shared by purge, revoke and
    * disconnect so the three can never drift apart. Clears everything that
    * was learned from (or queued for) a server account: queued events,
@@ -575,10 +615,15 @@
    *   (revoke/disconnect). Settings (server, email, preferences) are kept.
    * - bookmarkBaseline 'empty-server' (purge): the server tree was just
    *   deleted while this device stays paired, so record a synced-empty
-   *   baseline — otherwise the next sync would re-upload the whole local
-   *   tree and resurrect what was purged. A later user edit marks dirty
-   *   and resumes normal sync. Default 'never-synced' (revoke/disconnect):
-   *   the next pairing uploads afresh.
+   *   baseline at options.bookmarkVersion (the purge version) and DETACH
+   *   the local tree: every native bookmark present now is recorded in
+   *   detachedBookmarkNativeIds and excluded from future uploads, so
+   *   editing a pre-purge bookmark cannot resurrect the purged tree.
+   *   Bookmarks created or imported after the purge have new native ids
+   *   and sync normally — that is the fresh-restart path. The local
+   *   bookmarks themselves are never deleted by a purge. Default
+   *   'never-synced' (revoke/disconnect): the next pairing uploads afresh
+   *   and any detached set is cleared.
    * - historyImport 'mark-current' (purge): keep the current account marked
    *   as imported so the one-time browser-history import does not resurrect
    *   purged history on the next start. Default clears every marker.
@@ -602,6 +647,13 @@
       await this.setDeviceInfo({ id: null, name: '', registeredAt: null });
     }
 
+    // Detach snapshot must be taken before anything is cleared, while the
+    // local tree is still exactly the pre-purge tree.
+    let detachedNativeIds = null;
+    if (options.bookmarkBaseline === 'empty-server') {
+      detachedNativeIds = await this.snapshotLocalBookmarkNativeIds();
+    }
+
     const removeKeys = [
       'tabSnapshot',
       'tabCache',
@@ -617,6 +669,7 @@
       'receivedSharedLinks',
       'sharedLinkNotificationUrls',
       'serverEpoch',
+      'detachedBookmarkNativeIds',
       'bookmarkLocalWinsMigrationNotice',
       'diagnosticsSnapshot',
       'errorLog'
@@ -639,14 +692,26 @@
       this.cache.delete(key);
     }
 
+    const purgeBaseline = options.bookmarkBaseline === 'empty-server';
+    const purgeVersion = purgeBaseline && Number(options.bookmarkVersion) > 0
+      ? Number(options.bookmarkVersion) : 0;
+    const recordedPurgedVersion = purgeBaseline && Number(options.purgedVersion) > 0
+      ? Number(options.purgedVersion) : purgeVersion;
     await this.set('bookmarkSyncState', {
-      lastServerVersion: 0,
+      // Record the purge version, not 0: a base of 0 predates the purge,
+      // so the server would (rightly) refuse the next push as pre-purge.
+      lastServerVersion: purgeVersion,
       localDirty: false,
-      lastSyncedAt: options.bookmarkBaseline === 'empty-server' ? now : null,
+      lastSyncedAt: purgeBaseline ? now : null,
       lastError: null,
-      lastServerNodes: options.bookmarkBaseline === 'empty-server' ? [] : null,
+      lastServerNodes: purgeBaseline ? [] : null,
+      bookmarkTombstones: [],
+      purgedVersion: recordedPurgedVersion,
       pendingConflict: null
     });
+    if (detachedNativeIds) {
+      await this.set('detachedBookmarkNativeIds', detachedNativeIds);
+    }
     await this.set('syncState', {
       lastSyncTime: null,
       lastSyncResult: null,

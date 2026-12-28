@@ -3631,6 +3631,17 @@ class OptionsController {
     try {
       const tree = await ext.bookmarks.getTree();
       root.textContent = '';
+      const detached = typeof this.storage.getDetachedBookmarkNativeIds === 'function'
+        ? await this.storage.getDetachedBookmarkNativeIds() : [];
+      if (detached.length > 0) {
+        const note = document.createElement('p');
+        note.className = 'help-text';
+        note.textContent =
+          `${detached.length} bookmark(s) below predate the last server purge. ` +
+          'They exist only in this browser and will not sync again; ' +
+          'bookmarks you create or import now sync normally.';
+        root.appendChild(note);
+      }
       const mount = document.createElement('div');
       mount.className = 'bookmark-tree__mount';
       const kids = tree && tree[0] && tree[0].children ? tree[0].children : [];
@@ -4499,15 +4510,40 @@ class OptionsController {
 
   openPurgeServerModal() {
     this.openDangerConfirm({
-      title: 'Delete synced data on server?',
+      title: 'Delete all synced data on server?',
       bodyHtml:
-        '<p>This removes <strong>all</strong> tab history, live tab snapshots, and the bookmark tree stored on the server for your account. Your devices stay paired. You cannot undo this.</p>',
+        '<p>This permanently deletes everything stored on the server for ' +
+        'your account: the synced bookmark tree, tab snapshots, synced ' +
+        'history, queued sent links, <strong>and dedupe backups</strong> ' +
+        '(download them first if you may need them). Your devices stay ' +
+        'paired. You cannot undo this.</p>' +
+        '<p>Bookmarks and history <strong>in this browser stay</strong>. ' +
+        'Existing bookmarks are detached from sync, so editing them will ' +
+        'not bring the deleted data back; only bookmarks you create or ' +
+        'import after the purge will sync.</p>' +
+        '<div class="checkbox-group">' +
+        '<input type="checkbox" id="purgeAlsoLocalBookmarks">' +
+        '<label for="purgeAlsoLocalBookmarks">Also delete all bookmarks ' +
+        'in this browser (clean slate here too)</label>' +
+        '</div>',
       confirmLabel: 'Delete server data',
-      onConfirm: () => this.executePurgeServerData()
+      onConfirm: async () => {
+        const alsoLocal =
+          document.getElementById('purgeAlsoLocalBookmarks')?.checked === true;
+        if (alsoLocal && !confirm(
+          'Also delete ALL bookmarks in this browser?\n\n' +
+          'They will be captured into MySync\'s 30-day bookmark trash ' +
+          '(Bookmarks tab → Restore deleted bookmarks), but the folder ' +
+          'structure will not come back exactly. This cannot be undone ' +
+          'after 30 days.')) {
+          return;
+        }
+        await this.executePurgeServerData(alsoLocal);
+      }
     });
   }
 
-  async executePurgeServerData() {
+  async executePurgeServerData(deleteLocalBookmarks = false) {
     const config = await this.storage.getConfig();
     if (!config.serverUrl || !config.deviceToken) {
       this.showNotification('Not connected');
@@ -4515,17 +4551,22 @@ class OptionsController {
     }
     this.apiClient.configure(config.serverUrl, config.deviceToken);
     try {
-      await this.apiClient.purgeSyncedData();
-      // Full derived-state reset with an empty-server baseline, via the
-      // background so in-memory state/timers reset too. Without this the
-      // next sync re-uploads queued events/bookmarks and resurrects the
-      // purged data. Devices stay paired; local bookmarks/history stay.
+      const purged = await this.apiClient.purgeSyncedData();
+      const bookmarkVersion = Number(purged && purged.bookmark_version) || 0;
+      // Full derived-state reset with an empty-server baseline at the
+      // purge version, via the background so in-memory state/timers reset
+      // too. The reset detaches the pre-purge local bookmarks: without
+      // that, the next bookmark edit re-uploaded the whole local tree
+      // and silently undid the purge. Devices stay paired; local
+      // bookmarks/history stay unless explicitly deleted below.
       let reset = false;
       try {
         const response = await ext.runtime.sendMessage({
           type: 'RESET_DERIVED_STATE',
           clearPairing: false,
           bookmarkBaseline: 'empty-server',
+          bookmarkVersion,
+          purgedVersion: bookmarkVersion,
           historyImport: 'mark-current'
         });
         reset = !!(response && response.success);
@@ -4536,14 +4577,72 @@ class OptionsController {
         await this.storage.resetDerivedState({
           clearPairing: false,
           bookmarkBaseline: 'empty-server',
+          bookmarkVersion,
+          purgedVersion: bookmarkVersion,
           historyImport: 'mark-current'
         });
       }
-      this.showNotification('Server data deleted');
+      if (deleteLocalBookmarks) {
+        await this.deleteAllLocalBookmarks();
+      }
+      this.showNotification(deleteLocalBookmarks
+        ? 'Server data and local bookmarks deleted'
+        : 'Server data deleted; local bookmarks kept, detached from sync');
       await this.updateHistoryView();
       await this.updateQuotaPanel({ force: true });
+      await this.refreshLocalBookmarkTree();
+      await this.refreshBookmarkTrashBox();
     } catch (e) {
       this.showNotification(`Delete failed: ${(e && e.message) || e}`);
+    }
+  }
+
+  /**
+   * Remove every bookmark under the root folders in this browser.
+   * Only ever called from the purge dialog's explicit opt-in checkbox.
+   * Root folders themselves cannot (and must not) be removed.
+   */
+  async deleteAllLocalBookmarks() {
+    if (!ext.bookmarks || typeof ext.bookmarks.getTree !== 'function') {
+      return;
+    }
+    const tree = await ext.bookmarks.getTree();
+    const roots = (tree && tree[0] && tree[0].children) || [];
+    // Capture into the same 30-day trash the sweep uses, before removing
+    // anything. This runs after the purge reset (which clears old trash),
+    // so the capture survives as the undo path for the clean slate.
+    try {
+      const items = [];
+      const flatten = (node, path) => {
+        const here = path ? `${path}/${node.title || ''}` : (node.title || '');
+        if (node.url) {
+          items.push({ title: node.title || '', url: node.url, path });
+        }
+        for (const c of node.children || []) flatten(c, here);
+      };
+      for (const root of roots) {
+        for (const child of root.children || []) flatten(child, root.title || '');
+      }
+      if (items.length > 0) {
+        const trash = await this.storage.get('bookmarkTrash', []);
+        const kept = Array.isArray(trash) ? trash : [];
+        kept.push({ deletedAt: Date.now(), items });
+        await this.storage.set('bookmarkTrash', kept.slice(-20));
+      }
+    } catch (e) { /* capture is best-effort; deletion was explicit */ }
+    for (const root of roots) {
+      for (const child of root.children || []) {
+        try {
+          if (child.children) {
+            await ext.bookmarks.removeTree(String(child.id));
+          } else {
+            await ext.bookmarks.remove(String(child.id));
+          }
+        } catch (e) {
+          // One undeletable node (e.g. a managed bookmark) must not stop
+          // the rest of the clean slate.
+        }
+      }
     }
   }
 

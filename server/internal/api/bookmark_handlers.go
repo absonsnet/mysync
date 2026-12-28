@@ -22,7 +22,7 @@ func (r *Router) getBookmarks(w http.ResponseWriter, req *http.Request) {
 	}
 	defer tx.Rollback()
 
-	version, err := r.loadBookmarkVersion(tx, userID)
+	version, purgedVersion, err := r.loadBookmarkVersions(tx, userID)
 	if err != nil {
 		log.Printf("getBookmarks: version: %v", err)
 		writeError(w, "Database error", http.StatusInternalServerError)
@@ -47,7 +47,10 @@ func (r *Router) getBookmarks(w http.ResponseWriter, req *http.Request) {
 	if nodes == nil {
 		nodes = []models.BookmarkNode{}
 	}
-	writeJSON(w, models.BookmarksResponse{Version: version, Nodes: nodes, Tombstones: tombstones})
+	writeJSON(w, models.BookmarksResponse{
+		Version: version, Nodes: nodes, Tombstones: tombstones,
+		PurgedVersion: purgedVersion,
+	})
 }
 
 // putBookmarks handles PUT /bookmarks (full tree replace, optimistic version).
@@ -81,11 +84,42 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 	defer tx.Rollback()
 
 	_, _ = tx.Exec(`INSERT OR IGNORE INTO bookmark_state (user_id, version) VALUES (?, 0)`, userID)
-	var serverVer int64
-	if err := tx.QueryRow(`SELECT version FROM bookmark_state WHERE user_id = ?`, userID).Scan(&serverVer); err != nil {
+	serverVer, purgedVersion, err := r.loadBookmarkVersions(tx, userID)
+	if err != nil {
 		log.Printf("putBookmarks: load version: %v", err)
 		writeError(w, "Database error", http.StatusInternalServerError)
 		return
+	}
+
+	// Purge guard: a push whose base predates the last purge carries the
+	// pre-purge tree (a device that was offline for the purge, or one
+	// whose local copy was never detached). Merging it would resurrect
+	// everything the user explicitly deleted. Refuse with a distinct
+	// error so the client detaches its local tree and starts from the
+	// empty baseline instead of merging. A base at/after the purge
+	// version has seen the clean slate and pushes normally.
+	if purgedVersion > 0 {
+		base := int64(0)
+		if body.BaseVersion != nil {
+			base = *body.BaseVersion
+		}
+		if base < purgedVersion {
+			nodes, _ := r.loadBookmarkNodes(tx, userID)
+			if nodes == nil {
+				nodes = []models.BookmarkNode{}
+			}
+			tombstones, _ := loadTombstoneIDs(tx, userID)
+			writeJSONStatus(w, http.StatusConflict, models.BookmarksConflictResponse{
+				Error:         "data_purged",
+				ServerVersion: serverVer,
+				BaseVersion:   base,
+				Nodes:         nodes,
+				Tombstones:    tombstones,
+				PurgedVersion: purgedVersion,
+				Hint:          "Account data was purged after your base version; detach the local tree and sync from the empty baseline",
+			})
+			return
+		}
 	}
 
 	// Optimistic locking is mandatory once the server holds a tree: every
@@ -108,6 +142,7 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 			BaseVersion:   base,
 			Nodes:         nodes,
 			Tombstones:    tombstones,
+			PurgedVersion: purgedVersion,
 			Hint:          "GET /bookmarks then merge and retry with base_version = server version",
 		})
 		return
@@ -121,6 +156,7 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 			BaseVersion:   *body.BaseVersion,
 			Nodes:         nodes,
 			Tombstones:    tombstones,
+			PurgedVersion: purgedVersion,
 			Hint:          "GET /bookmarks then merge and retry with base_version = server version",
 		})
 		return
@@ -239,12 +275,21 @@ func (r *Router) putBookmarks(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Router) loadBookmarkVersion(tx *sql.Tx, userID string) (int64, error) {
-	var v int64
-	err := tx.QueryRow(`SELECT version FROM bookmark_state WHERE user_id = ?`, userID).Scan(&v)
-	if err == sql.ErrNoRows {
-		return 0, nil
-	}
+	v, _, err := r.loadBookmarkVersions(tx, userID)
 	return v, err
+}
+
+// loadBookmarkVersions returns the tree version and the version at which
+// the account was last purged (0 = never purged).
+func (r *Router) loadBookmarkVersions(tx *sql.Tx, userID string) (int64, int64, error) {
+	var v, purged int64
+	err := tx.QueryRow(
+		`SELECT version, purged_version FROM bookmark_state WHERE user_id = ?`,
+		userID).Scan(&v, &purged)
+	if err == sql.ErrNoRows {
+		return 0, 0, nil
+	}
+	return v, purged, err
 }
 
 func (r *Router) loadBookmarkNodes(tx *sql.Tx, userID string) ([]models.BookmarkNode, error) {

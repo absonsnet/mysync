@@ -100,6 +100,10 @@ func Migrate(db *DB) error {
 	}{
 		{"devices", "revoked_at", "DATETIME"},
 		{"tab_history", "update_triggers", "TEXT"},
+		// Bookmark version at which the account was last purged (0 = never).
+		// Clients whose base predates it must not push: their tree is the
+		// pre-purge tree and uploading it would resurrect the purge.
+		{"bookmark_state", "purged_version", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, a := range additive {
 		if err := addColumnIfMissing(db, a.table, a.column, a.def); err != nil {
